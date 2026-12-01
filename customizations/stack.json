@@ -4,5 +4,11 @@
   "upstreamBranch": "main",
   "integrationBranch": "naccount/main",
   "commitTopicTrailer": "NAccount-Patch-Topic",
-  "topics": [{ "id": "cloudflare-email" }, { "id": "admin-loading" }, { "id": "user-portal" }]
+  "topics": [
+    { "id": "cloudflare-email" },
+    { "id": "admin-loading" },
+    { "id": "user-portal" },
+    { "id": "loom-enrollment" },
+    { "id": "hosted-vault" }
+  ]
 }

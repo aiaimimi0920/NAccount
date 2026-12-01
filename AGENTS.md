@@ -9,3 +9,4 @@
 - 不改动 MiDot。保留既有编辑和数据。测试、构建与临时产物默认放到 `C:/Users/Public/nas_home/AI/GameEditor/linshi`。
 - 新增和修改文本使用 UTF-8 无 BOM；兼容 Windows PowerShell 5.1，Python 工具要求 3.11+。UNC 路径先改用持久映射盘或等效本地路径。
 - 修改编排脚本后运行 `python -m unittest discover -s tests -v`；部署 dry-run 不等于真实云端验收。
+- 同轮并发读取关联补丁、`.sba/` 配置与测试文件，成批完成同一主题的定制或编排改动后再统一运行一次 `export`、`verify` 与测试套件，避免小步重复打包和短间隔轮询终端。
