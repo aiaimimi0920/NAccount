@@ -49,6 +49,19 @@ class PublicDomainTests(unittest.TestCase):
         return [{'id': i, 'service': 'auth-worker', 'environment': 'production', 'hostname': h}
                 for h, i in self.rows.items()]
 
+    def test_domain_binding_id_is_not_an_account_id_or_an_arbitrary_path(self):
+        for value in ('01234567' * 4, '01234567' * 5, None, 123, '', 'f'*31, '0'*33, '1'*39, '1'*41,
+                      'a'*39+'/', 'g'*40, 'A'*32, 'f'*40+'\n', '0'*32+'/records'):
+            self.rows = {self.old: value}
+            with self.subTest(value=value), patch('repair.domains', return_value=self.provider_rows()):
+                if value in ('01234567'*4, '01234567'*5):
+                    self.assertEqual(domains.inventory(self.settings, 'server', {self.old}), self.rows)
+                else:
+                    with self.assertRaises(StackError): domains.inventory(self.settings, 'server', {self.old})
+        self.rows = {self.old: 'a'*40, 'auth.example.test': 'a'*40}
+        with patch('repair.domains', return_value=self.provider_rows()), self.assertRaises(StackError):
+            domains.inventory(self.settings, 'server', {self.old})
+
     def test_preflight_validates_real_worker_storage_and_live_issuer(self):
         settings = {'bindings': [{'name': 'DB', 'type': 'd1', 'id': 'db-fixture'},
                                  {'name': 'KV', 'type': 'kv_namespace', 'namespace_id': 'kv-fixture'},
@@ -89,7 +102,7 @@ class PublicDomainTests(unittest.TestCase):
 
     def test_does_not_replace_dns_or_retire_before_verified_rebind(self):
         for mode in ('ok', 'dns-conflict', 'not-ready', 'id-changed', 'unexpected-binding', 'provider-alias'):
-            self.rows = {self.old: 'a' * 32}
+            self.rows = {self.old: '01234567' * 5}
             before = self.rows.copy()
             writes = []
             def api(_s, path, *, method='GET', payload=None):
@@ -106,7 +119,7 @@ class PublicDomainTests(unittest.TestCase):
                     [self.old, 'account.example.test', 'auth.example.test'])],
                     'override_scope': False, 'override_existing_origin': False, 'override_existing_dns_record': False})
                 if mode == 'dns-conflict': raise StackError('DNS conflict')
-                self.rows.update({'auth.example.test': 'b'*32, 'account.example.test': 'c'*32})
+                self.rows.update({'auth.example.test': 'b'*40, 'account.example.test': 'c'*32})
                 if mode == 'unexpected-binding': self.rows['other.example.test'] = 'd'*32
             def observe(_s):
                 self.assertIn(self.old, self.rows)
@@ -156,3 +169,18 @@ class PublicDomainTests(unittest.TestCase):
                 else:
                     with self.assertRaises(StackError): ready.check_admin(self.settings)
                 self.assertEqual(probe.call_count, count)
+
+    def test_access_gated_admin_is_not_a_successful_admin_login(self):
+        self.settings['admin']['url'] = 'https://naccount-admin.yamiyu.com'
+        gate = 'https://aiaimimi.cloudflareaccess.com/cdn-cgi/access/login/naccount-admin.yamiyu.com'
+        for location, deny, ok in [(gate+'?redirect_url=%2F', 403, True), (gate, 200, False),
+                                   (gate.replace('aiaimimi.', 'other.'), 401, False),
+                                   (gate.replace('login/naccount-', 'login/other-'), 401, False)]:
+            with self.subTest(location=location, deny=deny), patch.object(ready, 'probe', side_effect=[
+                    (302, {'Location': location}, b''), (deny, {}, b'')]) as reads:
+                if ok:
+                    self.assertEqual([c['id'] for c in ready.check_admin(self.settings)],
+                                     ['admin-access-gated', 'anonymous-admin-api-denied'])
+                else:
+                    with self.assertRaises(StackError): ready.check_admin(self.settings)
+                self.assertNotIn(location, [call.args[0] for call in reads.call_args_list])

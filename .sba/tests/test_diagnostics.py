@@ -119,12 +119,12 @@ class DiagnosticsTests(unittest.TestCase):
 
     def test_diagnostic_module_is_inside_build_hash_fence(self):
         temp = scratch('naccount-diagnostic-hash-')
-        for name in ['cloudflare.py', 'lifecycle.py', 'springbok.py', 'repair.py', 'security_migration_repair.py', 'readiness_repair.py', 'portal.py', 'diagnostics.py', 'admin_bootstrap.py', 'admin_bootstrap.mjs', 'public_domains.py', 'public_readiness.py', 'account_entry.mjs']:
+        for name in ['cloudflare.py', 'lifecycle.py', 'springbok.py', 'repair.py', 'security_migration_repair.py', 'readiness_repair.py', 'public_domain_repair.py', 'portal.py', 'diagnostics.py', 'admin_bootstrap.py', 'admin_bootstrap.mjs', 'public_domains.py', 'public_readiness.py', 'account_entry.mjs']:
             (temp / name).write_text('fixture', encoding='utf-8')
         with patch.object(deploy, '__file__', str(temp / 'cloudflare.py')):
             before = deploy.deployment_tools_hash()
             write_json(temp / 'release.json', {'state': 'built', 'deploymentScriptSha256': before})
-            for name in ('diagnostics.py', 'public_readiness.py', 'public_domains.py', 'account_entry.mjs'):
+            for name in ('diagnostics.py', 'public_domain_repair.py', 'public_readiness.py', 'public_domains.py', 'account_entry.mjs'):
                 with self.subTest(name=name):
                     (temp / name).write_text('changed', encoding='utf-8')
                     self.assertNotEqual(before, deploy.deployment_tools_hash())

@@ -42,8 +42,12 @@ def validate_context(request):
     allowed = {('admin-publish', code) for code in ADMIN_PUBLISH_ERRORS} | {
         ('security-migration', 'NACCOUNT_SERVER_PUBLISH_COMMAND_CF_7500'),
         ('readiness-only', 'NACCOUNT_READINESS_FAILED'),
+        ('public-domain-cutover', 'NACCOUNT_CONFIGURATION_FAILED'),
     }
     require((context['repairId'], context['errorCode']) in allowed)
+    if context['repairId'] == 'public-domain-cutover':
+        from public_domain_repair import validate_parent
+        validate_parent(request)
     if context['repairId'] == 'security-migration':
         require(request.get('previous') == {
             'applicationVersion': '3.2.0', 'sourceSha': 'a8621252ab167e70f4abae6896cc7458faf17235'})
@@ -176,6 +180,9 @@ def execute(request, settings, root, on_stage, configure_admin, readiness):
     if request['context']['repairId'] == 'security-migration':
         from security_migration_repair import execute as resume
         return resume(request, settings, root, on_stage, configure_admin, readiness)
+    if request['context']['repairId'] == 'public-domain-cutover':
+        from public_domain_repair import execute as cutover
+        return cutover(request, settings, root, on_stage, configure_admin, readiness)
     on_stage('admin-config', False)
     before = preflight(settings)
     settings, secret = configure_admin(settings, read_only=True)

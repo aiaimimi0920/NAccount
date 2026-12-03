@@ -42,10 +42,12 @@ def inventory(settings, role, desired):
     import repair
     name = settings[role]['name']
     rows = [r for r in repair.domains(settings) if r['hostname'] in desired or r['service'] == name]
+    # A Workers domain binding can have 40 hex digits. It is not a Zone/account/KV ID.
     require(all(r['service'] == name and r['environment'] == 'production' and
-                isinstance(r.get('id'), str) and re.fullmatch(r'[a-f0-9]{32}', r['id']) for r in rows),
+                isinstance(r.get('id'), str) and re.fullmatch(r'[a-f0-9]{32}(?:[a-f0-9]{8})?', r['id']) for r in rows),
             'domain belongs to another service or has no confirmed provider ID')
     require(len({r['hostname'] for r in rows}) == len(rows), 'duplicate custom domain')
+    require(len({r['id'] for r in rows}) == len(rows), 'duplicate custom domain ID')
     return {r['hostname']: r['id'] for r in rows}
 
 

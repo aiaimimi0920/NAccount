@@ -11,4 +11,5 @@
 - 程序调用使用 `--json`，以退出码和 stdout 中单个 JSON 对象判断已解析动作的结果；参数语法错误可能只有 stderr 和非零退出码。stderr 是供人排障的日志，不作为稳定协议。`state=deployed-unverified` 只表示命令完成，不能代表注册、登录和邮件等业务验收通过。
 - `security-migration` repair 仅处理已固定的 3.2.0 远程0050迁移失败；全部限定条件见 README。不能把它扩展成通用重试或把 admin-publish 的“不迁移”边界套用于此动作；两个动作均不得重放父任务。
 - `readiness-only` 仅只读核验固定 3.2.1 已发布现场；不得添加发布或迁移，不将本次区间保全解释为历史追认，不修改旧 unknown 回执。
+- `public-domain-cutover` 仅处理固定 3.5.0 `update` 的已验证零写入回执；只能在旧域、旧 Worker 版本、已有完整迁移和原存储等证据全部相符时继续。不执行 D1 schema 迁移，不把其他配置错误当作重试许可。
 - 修改本目录编排脚本后运行 `python -m unittest discover -s tests -v`。测试放在 `.sba/tests/`，根目录 `tests/test_sba.py` 只负责标准测试发现。源码、注释和文档使用 UTF-8 无 BOM。

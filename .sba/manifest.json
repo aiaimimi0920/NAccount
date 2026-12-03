@@ -2,7 +2,7 @@
   "schemaVersion": 3,
   "id": "naccount-cloudflare",
   "name": "NAccount Cloudflare deployment",
-  "version": "3.5.0",
+  "version": "3.5.1",
   "entrypoint": "springbok.ps1",
   "runtime": { "runner": "windows-2025", "powershell": "5.1", "python": "3.12", "node": "22" },
   "actions": {
@@ -42,6 +42,13 @@
       "name": "只读核验已发布版本",
       "fromActions": ["deploy", "update", "repair"],
       "fromErrorCodes": ["NACCOUNT_READINESS_FAILED"],
+      "secretNames": ["CLOUDFLARE_API_TOKEN"]
+    },
+    {
+      "id": "public-domain-cutover",
+      "name": "从已确认零写入的域名预检恢复",
+      "fromActions": ["update"],
+      "fromErrorCodes": ["NACCOUNT_CONFIGURATION_FAILED"],
       "secretNames": ["CLOUDFLARE_API_TOKEN"]
     }
   ],
