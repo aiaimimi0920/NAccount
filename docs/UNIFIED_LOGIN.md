@@ -109,6 +109,22 @@ async function startLogin(screen) {
    `end_session_endpoint`，`/oauth2/v1/logout` 会同时清理当前应用与跨应用主 SSO 会话并原样回传 `state`）。
    外部服务仅离线验 JWT 时，不能保证 NAccount 停用账号后它的既有会话立即失效。
 
+### EasyEmail 接入的本地核对边界
+
+- 使用当前应用独立登记的 SPA client，通过 discovery 的 `authorization_endpoint` 发起登录。
+  本轮源码修复让 `token_endpoint_auth_methods_supported` 同时声明 `client_secret_basic` 与
+  `none`，与既有服务端路径一致：SPA 授权码 + S256 PKCE 不要求 client secret，
+  S2S `client_credentials` 仍要求 Basic 认证；本次没有放宽鉴权，也没有部署该修复。
+- 回调和登出返回都必须登记在该应用的 `redirectUris` 列表。当前 logout 没有独立的
+  `post_logout_redirect_uris` 字段；未登记的登出返回会退回首个已登记回调，而非返回请求地址。
+  因此只登记 `/auth/callback` 不等于站点首页也已获准作为登出返回。
+- 当前 refresh 响应只返回新 access token，不轮换或返回新的 refresh token。客户端应保留原
+  refresh token，退出时显式撤销它，并清理自身业务会话；SSO logout 不能代替这两步。
+- `easyemail-local-fixture`、`https://mail.example.test/auth/callback` 和
+  `https://mail.example.test` 仅为内存数据库测试登记，不是线上登记记录。
+  本地未确认 EasyEmail 实际 client type、client ID、精确 callback/logout return 或业务 Cookie。
+  不应从合成通过推断真实接入或生产版本已经可用。
+
 新接入优先使用整页跳转/系统浏览器。不要直接搬运用户中心专用 `AuthDialog`：它绑定门户
 storage key、profile API 与取消生命周期。若应用另做 popup，必须同时校验消息 `origin`、
 `source`、state 和在途交易；上游 SDK 的 popup 路径未在本轮做完整安全加固或重新发布。

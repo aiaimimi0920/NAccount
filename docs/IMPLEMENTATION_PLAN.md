@@ -1,5 +1,15 @@
 # 初始工程落地范围
 
+## 3.4.0 本地 OIDC 回归（2026-12-03，已授权提交，未部署）
+
+- 按 EasyEmail 依赖核对标准 authorize、合成登记 callback/logout return、PKCE、刷新、撤销与 SSO。
+- 修复 discovery 漏报 public client `none`，不改实际鉴权；用户后续授权提交推送，
+  定制提交 `30d2338` 使用 `user-portal` trailer，export/verify 通过，共 18 项补丁；
+  原 17 项补丁逐字节不变，官方基线保持不变。
+- 本地聚焦 164/164、TypeScript、主仓库 120/120 和原 catalog 核验通过。
+  没有生产登记、真实浏览器业务会话、邮件或外部 IdP 验收。
+- 命令、回执、失败历史与后续边界见 [本地 OIDC 验证](LOCAL_OIDC_VALIDATION.md)。
+
 ## NA-17：全栈安全闭环、边缘性能、OIDC 跨应用 SSO 与三端双语升级（SBA 3.3.0，2026-11-22）
 
 基于主仓库 `b28f7077` 与定制 `8a561bb8` 完成全栈优化，经用户授权提交定制历史并导出 SBA `3.3.0` 补丁栈：
