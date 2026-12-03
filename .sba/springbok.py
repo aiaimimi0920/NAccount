@@ -15,6 +15,7 @@ import cloudflare as deploy
 import lifecycle
 import admin_bootstrap
 import repair
+import public_domains
 from diagnostics import result_diagnostics, result_error
 from stack import ROOT, Stack, StackError, atomic_json, clean, git, read_json, scratch, write_json
 
@@ -81,6 +82,8 @@ def public_settings(settings, manifest):
         raise StackError('Unexpected public configuration fields')
     for key, allowed in [('database', {'name', 'id'}), ('server', {'name', 'url', 'secretNames'}),
                          ('admin', {'name', 'url', 'spaClientId', 's2sClientId'})]:
+        if key == 'server' and isinstance(settings[key], dict) and 'accountUrl' in settings[key]:
+            allowed = allowed | {'accountUrl'}
         if key == 'admin' and isinstance(settings[key], dict) and 'bootstrapEmail' in settings[key]:
             allowed = allowed | {'bootstrapEmail'}
             if not isinstance(settings[key]['bootstrapEmail'], str) or not re.fullmatch(r'[a-z0-9][a-z0-9._%+\-]{0,63}@gmail\.com', settings[key]['bootstrapEmail']):
@@ -132,6 +135,9 @@ def configure_admin(settings: dict, *, read_only: bool = False) -> tuple[dict, s
 
 
 def readiness(settings: dict, *, admin_http: bool = True) -> list[dict]:
+    if public_domains.enabled(settings):
+        from public_readiness import check_public, check_admin
+        return check_public(settings) + (check_admin(settings) if admin_http else [])
     checks = []
     # 使用真实的应用探针标识，避免默认 Python-urllib 被边缘规则拒绝；不携带凭据。
     headers = {'User-Agent': 'NAccount-SBA/2.0'}
@@ -191,6 +197,14 @@ def execute(value: dict, root: Path = ROOT, *, on_stage=lambda _stage, _writes: 
         on_stage('configuration', False)
         lifecycle.require_unused_workers(settings)
     snapshot = None
+    key_witness = None
+    original_domains, post_witness = {}, None
+    if request['action'] == 'update' and public_domains.enabled(settings):
+        on_stage('configuration', False)
+        for role in ('server', 'admin'):
+            original_domains[role] = public_domains.preflight(settings, role, must_exist=True)
+        configure_admin(settings, read_only=True)
+        key_witness = repair.key_witness(settings)
     if request['action'] in ('update', 'preview'):
         on_stage('snapshot', False)
         source = request['context']['source']['configuration'] if preview else settings
@@ -226,21 +240,34 @@ def execute(value: dict, root: Path = ROOT, *, on_stage=lambda _stage, _writes: 
         on_stage('isolation', True)
         lifecycle.isolate_apps(settings)
     import portal
+    if key_witness is not None:
+        post_witness = portal.expected_rows_after_cutover(settings, snapshot['witness'], database_query)
     portal.configure(settings, database_query, preview=preview)
     if bootstrap:
         on_stage('admin-bootstrap', True)
         checks.append(admin_bootstrap.initialize(settings, generated, database_query))
         generated = None
-    deploy.publish(server, migrate=False)
+    if key_witness is None:
+        deploy.publish(server, migrate=False)
+    else:
+        deploy.publish(server, migrate=False, portal_read_only=True, expected_domains={'server': original_domains['server']})
     on_stage('admin-config', True)
-    settings, secret = configure_admin(settings)
+    settings, secret = configure_admin(settings, read_only=True) if key_witness is not None else configure_admin(settings)
     on_stage('admin-build', True)
     admin = deploy.build(root, settings, 'admin')
     with deploy.temporary_secret('SERVER_CLIENT_SECRET', secret):
         on_stage('admin-publish', True)
-        deploy.publish(admin, migrate=False)
+        if key_witness is None:
+            deploy.publish(admin, migrate=False)
+        else:
+            deploy.publish(admin, migrate=False, expected_domains={'admin-panel': original_domains['admin']})
     on_stage('readiness', True)
     checks.extend(readiness(settings))
+    if key_witness is not None:
+        on_stage('preservation', True)
+        lifecycle.prove_rows(settings, post_witness)
+        lifecycle.require(repair.key_witness(settings) == key_witness, 'Signing or session key changed during update')
+        checks.append({'id': 'existing-keys-preserved', 'passed': True})
     result = None
     if preview:
         # 源数据仅调用 export/query，核对源旧行全部保留且未被篡改；允许源库在构建窗口内正常新增业务行。

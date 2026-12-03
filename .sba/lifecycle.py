@@ -13,6 +13,7 @@ from urllib.parse import urlparse, quote
 from urllib.request import Request, urlopen
 
 import cloudflare as deploy
+import public_domains
 from stack import StackError, write_json
 
 
@@ -27,6 +28,8 @@ def inventory(settings):
               ('resource-session', 'kv', settings['kvId'])]
     for index, (role, field) in enumerate([('server', 'name'), ('server', 'url'), ('admin', 'name'), ('admin', 'url')]):
         values.append((f'target-{index}', 'worker' if field == 'name' else 'domain', settings[role][field]))
+    if public_domains.enabled(settings):
+        values.append(('target-4', 'domain', settings['server']['accountUrl']))
     return {(key, kind, account, remote) for key, kind, remote in values}
 
 
@@ -45,13 +48,14 @@ def check_inventory(rows, settings, *, allow_source_email: bool = False):
                     for r in email_rows))
     else:
         base_rows = rows
-    require(len(base_rows) == 6)
+    require(len(base_rows) == len(inventory(settings)))
     require({(r['key'], r['kind'], r['accountId'], r['remoteId']) for r in base_rows} == inventory(settings))
 
 
 def validate_context(request):
     action, context, settings = request['action'], request['context'], request['configuration']
     require(re.fullmatch(r'test-[a-f0-9]{12}', request['environment']))
+    require(not public_domains.enabled(settings), 'A preview cannot bind a branded account domain')
     require(settings['server']['name'] == request['environment'] + '-auth')
     require(settings['admin']['name'] == request['environment'] + '-admin')
     require(settings['database']['name'] == request['environment'] + '-db')
@@ -257,6 +261,7 @@ def isolation_checks(settings):
 
 def isolated_settings(settings):
     import copy
+    require(not public_domains.enabled(settings), 'A preview cannot inherit a production account domain')
     result = copy.deepcopy(settings);result['_sbaPreview'] = True
     result['vars'].update({key: '' for key in ('GOOGLE_AUTH_CLIENT_ID', 'FACEBOOK_AUTH_CLIENT_ID', 'GITHUB_AUTH_CLIENT_ID', 'GITHUB_AUTH_APP_NAME', 'DISCORD_AUTH_CLIENT_ID', 'APPLE_AUTH_CLIENT_ID', 'COMPANY_LOGO_URL', 'COMPANY_EMAIL_LOGO_URL')})
     result['vars'].update(OIDC_AUTH_PROVIDERS=[], EMBEDDED_AUTH_ORIGINS=[], ENABLE_SAML_SP=False, ENABLE_SAML_SSO_AS_SP=False, EMAIL_PROVIDER_NAME='disabled-preview')
@@ -279,7 +284,7 @@ def require_unused_workers(settings):
     for role in ('server', 'admin'):
         require(maybe_get(settings, '/workers/scripts/' + settings[role]['name'] + '/settings') is None,
                 'Target Worker already exists; refusing to overwrite')
-    hosts = {urlparse(settings[role]['url']).hostname for role in ('server', 'admin')}
+    hosts = public_domains.hosts_for(settings, 'server') | public_domains.hosts_for(settings, 'admin')
     require(not any(domain['hostname'] in hosts for domain in deploy.cloud_api(settings, '/workers/domains')),
             'Target domain already exists; refusing to replace')
 

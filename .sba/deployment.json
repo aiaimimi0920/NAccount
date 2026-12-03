@@ -6,7 +6,7 @@
   "accountPath": ["accountId"],
   "administrator": {"emailPath": ["admin", "bootstrapEmail"], "secret": "ADMIN_BOOTSTRAP_PASSWORD"},
   "defaults": {
-    "server": {"name": "", "url": "", "secretNames": []},
+    "server": {"name": "", "url": "", "secretNames": [], "accountUrl": ""},
     "admin": {"name": "", "url": "", "spaClientId": "", "s2sClientId": ""},
     "vars": {
       "COMPANY_LOGO_URL": "",
@@ -23,13 +23,15 @@
     {"path": ["server", "url"], "label": "认证地址", "type": "text", "required": true, "template": "https://{instance}-auth.{subdomain:runtime}.workers.dev"},
     {"path": ["admin", "name"], "label": "管理后台", "type": "text", "required": true, "template": "{instance}-admin"},
     {"path": ["admin", "url"], "label": "后台地址", "type": "text", "required": true, "template": "https://{instance}-admin.{subdomain:runtime}.workers.dev"},
-    {"path": ["vars"], "label": "公开变量", "type": "json", "required": true, "template": null}
+    {"path": ["vars"], "label": "公开变量", "type": "json", "required": true, "template": null},
+    {"path": ["server", "accountUrl"], "label": "用户入口（可选）", "type": "text", "required": false, "template": null}
   ],
   "targets": [
     {"kind": "worker", "path": ["server", "name"], "account": "runtime"},
     {"kind": "domain", "path": ["server", "url"], "account": "runtime"},
     {"kind": "worker", "path": ["admin", "name"], "account": "runtime"},
-    {"kind": "domain", "path": ["admin", "url"], "account": "runtime"}
+    {"kind": "domain", "path": ["admin", "url"], "account": "runtime"},
+    {"kind": "domain", "path": ["server", "accountUrl"], "account": "runtime"}
   ],
   "resources": [
     {"key": "database", "label": "数据库", "kind": "d1", "idPath": ["database", "id"], "namePath": ["database", "name"], "account": "runtime", "nativeAccount": "runtime", "nameTemplate": "{instance}-db"},

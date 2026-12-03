@@ -1,5 +1,16 @@
 # Cloudflare 部署与更新
 
+## 3.5.0：在原实例切换正式域名
+
+`server.url` 是唯一 issuer；可选的 `server.accountUrl` 是同一个认证 Worker 的另一个受管 domain target，只提供用户入口。该字段省略或 `""` 表示没有品牌域，不得从生产继承到预演。后台 Worker、后台地址和发信域独立于这两个公开入口。接入方使用[新版开发文档](../docs/PUBLIC_INTEGRATION.md)。
+
+1. 只能从 SpringBok 当前 `service-state` 取原实例 `id`、最新 `previousTaskId`、完整配置与 D1/KV 标识；不能使用仓库历史上的 `cloudflare.production.json`，它指向不同资源。记录原 issuer、Worker 版本/域名和公开 JWKS，准备其他登录途径。本版不新增业务表迁移。
+2. 平台必须支持**显式的同实例注册 Zone 域名变更与可选 domain target**，才能设置 `domainMigration: true`，用 `domains` 分别选择 `server.url=auth`、`server.accountUrl=account`（`aiaimimi.com` Zone），`values` 与 `resources` 均为空对象。审阅 `plan.operation.domainMigration`，其余账号、连接、两个 Worker、管理域、D1/KV、vars 和秘密均不变。若原认证地址是 `workers.dev`，先核实账号子域和原 Worker 确实启用该地址；它没有自定义域 ID，不交给 DELETE。目标三个地址均须为独立自定义域。旧平台拒绝时停下，不改为首次 deploy、不手调 DNS 绕过平台。生产操作须固定已审 SHA；测试、PR 或计划成功都不是发布回执。
+3. `update` 在写入前核对已有绑定，取得 D1 备份、Time Travel 点及三项 KV 密钥的内存摘要。只更新门户自己的精确回调。品牌模式禁止 Wrangler 非交互覆盖别人的 DNS，使用不抢占的域名绑定；新入口通过匿名 HTTPS、discovery、JWKS、静态文件和门户回调核验后，才按原 Worker 的精确绑定 ID 撤下旧域。后台根页面返回 200 或语言跳转仅证实页面可达，另验管理 API 对匿名请求拒绝。
+4. 查询原任务认证回执，确认 `backup-created`、`data-preserved` 与 `existing-keys-preserved`，再做独立 `verify` 和产品真实登录。域名传播超时或发布部分完成时保留 `unknown`，不新建任务重试。先读回域名绑定、活动 Worker 版本、门户回调、后台依赖和原任务，再制定获批恢复方案；恢复路由/Worker 时必须同时修正门户回调，**不能**只回滚 Worker、重置原用户或自动还原 D1/KV。
+
+如需在切换前验证打包结果，用合成配置（`server.url`、`server.accountUrl` 均在 `.test` 下）执行 `build --component server` 或 `all`，然后从本仓库根运行 `node .sba/tests/public_bundle_smoke.mjs "<构建打印的 Release 绝对路径>"`。该脚本用锁定的 workerd、临时 D1/KV 和本地签名公钥核对入口、真实静态文件字节、discovery、JWKS 与门户；不需要生产凭据，也不代替线上验收。
+
 ## 3.3.1：SpringBok 新版（OPT-01～OPT-08 / `d591242`）契约对齐
 
 - **Cloudflare API 删除空正文与有界分页（对齐 `OPT-04` 与删除核对）**：`cloudflare.py` 的 `cloud_api()` 兼容 Worker/自定义域名 `DELETE` 返回 HTTP `200`/`204` 空正文（以随后的独立读回确认删除），并为无显式 `page=`/`limit=` 的 `GET` 列表响应提供基于 `result_info` 的有界自动分页（最多 20 页 / 1,000 条，页数超限、计数漂移或游标截断一律失败关闭）；新增 `CloudApiError` 在抑制原始响应正文的前提下提取单一数字错误码与 HTTP 状态码。
@@ -138,7 +149,7 @@ SpringBok 正式 `repair/admin-publish` 仅接受已验证的 `NACCOUNT_ADMIN_PU
 
 这些操作不由本轮脚本自动执行：准备 Cloudflare 账户、D1 数据库、KV namespace、两个 Worker 和两个可用的自定义域名；准备适当权限的 API token 与邮件提供方账号。对资源创建、域名绑定、费用与 token 权限单独审核。
 
-认证和后台使用不同 HTTPS 自定义域名，例如 `auth.example.com` 与 `accounts-admin.example.com`。当前部署配置有意拒绝同域名、带路径 URL 和 `workers.dev`，沿用锁定上游对同账户 Worker 间访问的部署要求，而非承诺支持所有 Cloudflare 拓扑。
+认证和后台使用不同 HTTPS 自定义域名；品牌模式还要求第三个独立用户入口。非品牌模式按 Worker 名校验自有 `workers.dev` 地址（包括预演）。带端口、凭据或非根路径的地址不属于域名合同。
 
 把 `.sba/environments/cloudflare.example.json` 复制为 `.sba/environments/production.local.json`，填写 accountId、D1 ID、KV ID、域名和邮件发送地址。`*.local.json` 已被忽略。使用 UTF-8 无 BOM 保存；示例中的 `REPLACE_*` 占位符会被拒绝。
 

@@ -1,5 +1,7 @@
 # 统一登录面板与应用接入
 
+正式域名、应用登记、验签、刷新/撤销与迁移清单以 [3.5.0 公网接入](PUBLIC_INTEGRATION.md) 为准。以下 3.2.8 发布记录仅说明该版本当时的上线状态。
+
 ## 状态与范围
 
 2026-10-24：3.2.8 已通过 SpringBok 更新原生产实例并完成独立可用性验证。
@@ -43,12 +45,12 @@ HTTP(S) 回调只显示 origin，不展示路径、查询内容或凭据。组�
 
 ## 框架无关的发起示例
 
-下面仅示范“发起交易”这一段，不是完整 SDK。示例域名和 client 必须换成部署与登记的实际值。
+下面仅示范“发起交易”这一段，不是完整 SDK。issuer 是正式域名；应用域名和 client 必须换成登记的实际值。
 同一应用的已验证 OIDC 客户端库也可以继续使用 discovery 暴露的旧 authorize endpoint。
 
 ```javascript
 const config = {
-  issuer: 'https://your-naccount.example.com',
+  issuer: 'https://auth.aiaimimi.com',
   clientId: 'your-registered-spa-client-id',
   redirectUri: 'https://your-app.example.com/auth/callback',
 }
@@ -96,7 +98,7 @@ async function startLogin(screen) {
    最长 10 分钟有效期（拒绝异常未来时间）。校验成功或确定失败后消费本地交易，禁止重复处理。
    用 `history.replaceState` 去掉回调中的 code/state/error，避免进入日志和后续 referrer。
 3. 向 `${issuer}/oauth2/v1/token` POST `application/x-www-form-urlencoded`：
-   `grant_type=authorization_code&code=...&code_verifier=...`。服务端除校验授权码与 PKCE 外，
+   `grant_type=authorization_code&code=...&code_verifier=...&client_id=...&redirect_uri=...`。服务端除校验授权码与 PKCE 外，
    当请求体传入 `client_id` 或 `redirect_uri` 时也会与授权请求精确比对（不一致即拒绝），
    同时保留不传这两个可选字段的既有客户端兼容。客户端仍须完成本地 `state`/交易核验。
 4. 用户 API 使用 Access Token（支持 `GET` 与 `POST` `${issuer}/oauth2/v1/userinfo`），不使用 ID Token 充当 bearer。
@@ -108,6 +110,22 @@ async function startLogin(screen) {
 6. 退出需要区分应用自己的会话、refresh token 撤销与 NAccount SSO logout（Discovery 已暴露
    `end_session_endpoint`，`/oauth2/v1/logout` 会同时清理当前应用与跨应用主 SSO 会话并原样回传 `state`）。
    外部服务仅离线验 JWT 时，不能保证 NAccount 停用账号后它的既有会话立即失效。
+
+### EasyEmail 接入的本地核对边界
+
+- 使用当前应用独立登记的 SPA client，通过 discovery 的 `authorization_endpoint` 发起登录。
+  本轮源码修复让 `token_endpoint_auth_methods_supported` 同时声明 `client_secret_basic` 与
+  `none`，与既有服务端路径一致：SPA 授权码 + S256 PKCE 不要求 client secret，
+  S2S `client_credentials` 仍要求 Basic 认证；本次没有放宽鉴权，也没有部署该修复。
+- 回调和登出返回都必须登记在该应用的 `redirectUris` 列表。当前 logout 没有独立的
+  `post_logout_redirect_uris` 字段；未登记的登出返回会退回首个已登记回调，而非返回请求地址。
+  因此只登记 `/auth/callback` 不等于站点首页也已获准作为登出返回。
+- 当前 refresh 响应只返回新 access token，不轮换或返回新的 refresh token。客户端应保留原
+  refresh token，退出时显式撤销它，并清理自身业务会话；SSO logout 不能代替这两步。
+- `easyemail-local-fixture`、`https://mail.example.test/auth/callback` 和
+  `https://mail.example.test` 仅为内存数据库测试登记，不是线上登记记录。
+  本地未确认 EasyEmail 实际 client type、client ID、精确 callback/logout return 或业务 Cookie。
+  不应从合成通过推断真实接入或生产版本已经可用。
 
 新接入优先使用整页跳转/系统浏览器。不要直接搬运用户中心专用 `AuthDialog`：它绑定门户
 storage key、profile API 与取消生命周期。若应用另做 popup，必须同时校验消息 `origin`、

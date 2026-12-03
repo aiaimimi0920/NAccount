@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from stack import (ROOT, Stack, StackError, contained, encode_json, git_bytes, local_path,
                    read_json, run, scratch, sha, write_json)
+import public_domains
 
 KEY_NAMES = {"sessionSecret", "jwtPublicSecret", "jwtPrivateSecret"}
 EXCLUDED = {"node_modules", ".git", ".next", ".wrangler", "__pycache__"}
@@ -41,7 +42,7 @@ def temporary_secret(name: str, value: str):
 
 def deployment_tools_hash():
     folder = Path(__file__).parent
-    return sha(b'\0'.join((folder / name).read_bytes() for name in ('cloudflare.py', 'lifecycle.py', 'springbok.py', 'repair.py', 'security_migration_repair.py', 'readiness_repair.py', 'portal.py', 'diagnostics.py', 'admin_bootstrap.py', 'admin_bootstrap.mjs')))
+    return sha(b'\0'.join((folder / name).read_bytes() for name in ('cloudflare.py', 'lifecycle.py', 'springbok.py', 'repair.py', 'security_migration_repair.py', 'readiness_repair.py', 'portal.py', 'diagnostics.py', 'admin_bootstrap.py', 'admin_bootstrap.mjs', 'public_domains.py', 'public_readiness.py', 'account_entry.mjs')))
 
 
 def config(path: Path, component: str) -> dict:
@@ -69,6 +70,7 @@ def config(path: Path, component: str) -> dict:
         result[role]["url"] = f"https://{parsed.hostname}"
     if len(set(hosts)) != 2 or result["server"]["name"] == result["admin"]["name"]:
         raise StackError("Auth and admin must have distinct Worker names and custom domains")
+    public_domains.validate(result)
     if component in ("admin", "all"):
         if not result["admin"].get("spaClientId") or not result["admin"].get("s2sClientId"):
             raise StackError("Bootstrap the server's Admin Panel clients before building admin/all")
@@ -109,6 +111,10 @@ def server_config(source: Path, settings: dict) -> dict:
     from portal import CLIENT_ID
     upstream['vars']['NACCOUNT_PORTAL_CLIENT_ID'] = CLIENT_ID
     upstream["vars"].update({"AUTH_SERVER_URL": settings["server"]["url"], "ENVIRONMENT": "prod"})
+    if public_domains.enabled(settings):
+        upstream['main'] = 'naccount-public-entry.mjs'
+        upstream['vars']['NACCOUNT_ENTRY_ORIGIN'] = settings['server']['accountUrl']
+        upstream['assets'].update(binding='ASSETS', run_worker_first=True)
     if settings.get('vars', {}).get('EMAIL_PROVIDER_NAME') == 'cloudflare':
         upstream['send_email'] = [{'name': 'CLOUDFLARE_EMAIL',
                                    'allowed_sender_addresses': [settings['vars']['CLOUDFLARE_SENDER_ADDRESS']]}]
@@ -125,6 +131,11 @@ def admin_config(source: Path, settings: dict) -> dict:
 
 
 def runtime_config(value: dict, settings: dict, role: str) -> dict:
+    if public_domains.enabled(settings):
+        # A non-interactive Wrangler deploy silently enables DNS/origin takeover.
+        # The branded release handles its declared custom domains separately, without overwrite.
+        public_domains.validate(settings)
+        value['routes'] = []
     if urlparse(settings[role]['url']).hostname.endswith('.workers.dev'):
         value.update(workers_dev=True, routes=[])
     value['compatibility_flags'] = sorted(set(value.get('compatibility_flags', [])) | {'global_fetch_strictly_public'})
@@ -172,6 +183,8 @@ def prepare(root: Path, settings: dict, component: str) -> Path:
         archive.extractall(source, filter="data")
     generated = {"server": server_config(source, settings), "admin-panel": admin_config(source, settings)}
     for role, value in generated.items():
+        if role == 'server' and public_domains.enabled(settings):
+            shutil.copyfile(Path(__file__).with_name('account_entry.mjs'), source / role / 'naccount-public-entry.mjs')
         original_main = value.pop('_previewOriginalMain', None)
         if original_main:
             from lifecycle import preview_entry, preview_guard
@@ -425,7 +438,7 @@ jwtPublicSecret:k.publicKey,jwtPrivateSecret:k.privateKey}));"""
     return {"state": "initialized", "release": str(release)}
 
 
-def publish(release: Path, *, migrate: bool, portal_read_only: bool = False) -> dict:
+def publish(release: Path, *, migrate: bool, portal_read_only: bool = False, expected_domains=None) -> dict:
     settings, receipt = checked_release(release)
     roles = components(receipt["component"])
     secrets = {}
@@ -442,6 +455,12 @@ def publish(release: Path, *, migrate: bool, portal_read_only: bool = False) -> 
     steps = []
     write_json(journal / "status.json", {"release": str(release), "state": "started", "steps": steps})
     try:
+        routes_before = {}
+        if public_domains.enabled(settings):
+            routes_before = {role: public_domains.preflight(settings, 'server' if role == 'server' else 'admin',
+                                                            must_exist=expected_domains is not None) for role in roles}
+            if expected_domains is not None and routes_before != expected_domains:
+                raise StackError('Domain ownership changed since instance preflight')
         if "server" in roles and migrate:
             wrangler(source, "server", ["d1", "export", "DB", "--remote", "--output", str(journal / "before-migration.sql")], settings, cloud=True)
             steps.append("database-backup")
@@ -458,6 +477,9 @@ def publish(release: Path, *, migrate: bool, portal_read_only: bool = False) -> 
                 steps.append(role + "-secrets")
             wrangler(source, role, ["deploy"], settings, cloud=True)
             steps.append(role + "-deployed")
+            if role in routes_before:
+                public_domains.bind(settings, 'server' if role == 'server' else 'admin', routes_before[role])
+                steps.append(role + "-domains-verified")
     except Exception:
         write_json(journal / "status.json", {"release": str(release), "state": "failed", "steps": steps})
         print(f"Deployment stopped; no automatic database rollback. Receipt: {journal}", file=sys.stderr)
@@ -480,7 +502,8 @@ def execute(args: argparse.Namespace) -> dict:
         lock = Stack(args.root).verify(catalog_only=True)
         result = {"state": "planned", "cloudWrites": False, "sourceHead": lock["head"], "component": args.component,
                   "accountId": settings["accountId"], "database": settings["database"], "kvId": settings["kvId"],
-                  "authUrl": settings["server"]["url"], "adminUrl": settings["admin"]["url"],
+                  "authUrl": settings["server"]["url"], "accountUrl": settings["server"].get("accountUrl", ""),
+                  "adminUrl": settings["admin"]["url"],
                   "steps": ["verify pinned source", "export isolated build copy", "npm ci", "typecheck",
                             "build", "wrangler deploy --dry-run", "explicit publish of this release"],
                   "automaticUpstreamUpdate": False, "automaticKeyRotation": False}

@@ -246,14 +246,14 @@ Gmail 管理员资料不等于 Google OAuth 应用；未完成第三方应用配
 
 ### OAuth 配置
 
-Gmail 管理员资源不提供 OAuth client。需要在两个平台分别创建应用；当前认证域名对应配置如下（仅为未来发布说明，本轮未写云）：
+Gmail 管理员资源不提供 OAuth client。以下是 **3.5.0 新 issuer** 对应的提供商配置，不是已经修改 Google/GitHub 控制台或完成授权的证明。普通应用的登录回调应登记在应用自己域下，见[公网接入](PUBLIC_INTEGRATION.md)。
 
 | 平台 | 公开 Worker vars | Worker secret | 精确 callback |
 | --- | --- | --- | --- |
-| Google | `GOOGLE_AUTH_CLIENT_ID` | `GOOGLE_AUTH_CLIENT_SECRET` | `https://naccount-auth.aiaimimi.com/account/social/google/callback` |
-| GitHub | `GITHUB_AUTH_CLIENT_ID`、`GITHUB_AUTH_APP_NAME` | `GITHUB_AUTH_CLIENT_SECRET` | `https://naccount-auth.aiaimimi.com/identity/v1/authorize-github` |
+| Google | `GOOGLE_AUTH_CLIENT_ID` | `GOOGLE_AUTH_CLIENT_SECRET` | `https://auth.aiaimimi.com/account/social/google/callback` |
+| GitHub | `GITHUB_AUTH_CLIENT_ID`、`GITHUB_AUTH_APP_NAME` | `GITHUB_AUTH_CLIENT_SECRET` | `https://auth.aiaimimi.com/identity/v1/authorize-github` |
 
-Google 同时配置 JavaScript origin `https://naccount-auth.aiaimimi.com`，用于既有 GIS 登录；绑定采用服务端 code exchange。preview 需要独立的 OAuth 应用配置，不复用生产秘密。
+Google 同时配置 JavaScript origin `https://auth.aiaimimi.com`，用于既有 GIS 登录；绑定采用服务端 code exchange。不要登记 `account.aiaimimi.com` 代替 issuer。preview 需要独立的 OAuth 应用配置，不复用生产秘密。
 
 SpringBok 当前只接收声明中的 Cloudflare/管理员初始化 secrets，没有通用 optional OAuth secret 输入/传递合同。本轮保持平台合同不变：公开参数放部署 vars，秘密由管理员单独配置到认证 Worker，或使用 standalone `.sba/deploy.ps1` 的 `server.secretNames` 和受控进程环境。不得把 secret 放公开 vars、JSON、日志或仓库，也不得为绕过平台校验擅加 manifest secret。实际部署后必须再验证秘密配置与真实授权。
 

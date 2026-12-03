@@ -10,6 +10,7 @@ from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 import cloudflare as deploy
 import lifecycle
+import public_domains
 from stack import Stack, StackError, read_json
 
 
@@ -124,14 +125,16 @@ def worker(settings, role):
 
 
 def role_domains(settings, rows, role):
-    host = urlparse(settings[role]['url']).hostname
-    return [row for row in rows if row.get('service') == settings[role]['name'] or row.get('hostname') == host]
+    hosts = public_domains.hosts_for(settings, role)
+    return sorted((row for row in rows if row.get('service') == settings[role]['name'] or row.get('hostname') in hosts),
+                  key=lambda r: r['hostname'])
 
 
 def bound_domain(settings, rows, role):
     selected = role_domains(settings, rows, role)
-    require(len(selected) == 1 and selected[0]['hostname'] == urlparse(settings[role]['url']).hostname
-            and selected[0]['service'] == settings[role]['name'] and selected[0]['environment'] == 'production')
+    hosts = public_domains.hosts_for(settings, role)
+    require(len(selected) == len(hosts) and {r['hostname'] for r in selected} == hosts
+            and all(r['service'] == settings[role]['name'] and r['environment'] == 'production' for r in selected))
     return selected
 
 

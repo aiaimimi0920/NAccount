@@ -1,0 +1,84 @@
+From 760fc04b9d85791ba8e28b4ba2da373780ab90d0 Mon Sep 17 00:00:00 2001
+From: aiaimimi0920 <153103332+aiaimimi0920@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 14:30:36 +0800
+Subject: [PATCH] test(scopes): account for the two seeded enrollment scopes
+
+NAccount-Patch-Topic: loom-enrollment
+---
+ server/src/__tests__/normal/s2s/scope.test.ts | 26 ++++++++++---------
+ 1 file changed, 14 insertions(+), 12 deletions(-)
+
+diff --git a/server/src/__tests__/normal/s2s/scope.test.ts b/server/src/__tests__/normal/s2s/scope.test.ts
+index 611e4cca129ff9a68bd86723da7d390d2dc6b5b7..26715b6baecd327c12c673cc82895a4a5d4777cf 100644
+--- a/server/src/__tests__/normal/s2s/scope.test.ts
++++ b/server/src/__tests__/normal/s2s/scope.test.ts
+@@ -17,17 +17,25 @@ import {
+ } from 'tests/util'
+ 
+ let db: Database
++let newScopeId: number
++let newScope: ReturnType<typeof expectedScope>
++// Only the D1/SQLite migration 0052 seeds the two NAccount enrollment scopes.
++const seededScopeNames = [
++  ...Object.values(Scope),
++  ...(process.env.TEST_MODE === 'node' ? [] : ['loom.bind', 'loom.enroll.consume']),
++]
+ 
+ beforeEach(async () => {
+   db = await migrate()
++  const { lastId } = await db.prepare('select max(id) as "lastId" from scope').get() as { lastId: number }
++  newScopeId = lastId + 1
++  newScope = expectedScope(newScopeId)
+ })
+ 
+ afterEach(async () => {
+   await db.close()
+ })
+ 
+-const newScopeId = Object.keys(Scope).length + 1
+-
+ const BaseRoute = routeConfig.InternalRoute.ApiScopes
+ 
+ const createNewScope = async (
+@@ -55,7 +63,7 @@ const createNewScope = async (
+   mock(db),
+ )
+ 
+-const newScope = {
++const expectedScope = (newScopeId: number) => ({
+   id: newScopeId,
+   name: 'test name',
+   type: 'spa',
+@@ -83,7 +91,7 @@ const newScope = {
+   createdAt: dbTime,
+   updatedAt: dbTime,
+   deletedAt: null,
+-}
++})
+ 
+ describe(
+   'get all',
+@@ -97,10 +105,7 @@ describe(
+           mock(db),
+         )
+         const json = await res.json() as { scopes: scopeModel.Record[] }
+-        expect(json.scopes.length).toBe(Object.keys(Scope).length)
+-        Object.values(Scope).forEach((key) => {
+-          expect(json.scopes.some((scope) => scope.name === key)).toBeTruthy()
+-        })
++        expect(json.scopes.map(scope => scope.name).sort()).toEqual([...seededScopeNames].sort())
+       },
+     )
+ 
+@@ -121,10 +126,7 @@ describe(
+           mock(db),
+         )
+         const json = await res.json() as { scopes: scopeModel.Record[] }
+-        expect(json.scopes.length).toBe(Object.keys(Scope).length)
+-        Object.values(Scope).forEach((key) => {
+-          expect(json.scopes.some((scope) => scope.name === key)).toBeTruthy()
+-        })
++        expect(json.scopes.map(scope => scope.name).sort()).toEqual([...seededScopeNames].sort())
+       },
+     )
+ 

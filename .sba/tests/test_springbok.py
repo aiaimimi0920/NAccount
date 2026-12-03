@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
-from contextlib import redirect_stderr
+from contextlib import ExitStack, redirect_stderr
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request
@@ -24,7 +24,8 @@ class SpringBokTests(unittest.TestCase):
         self.assertEqual(declaration['target'], 'cloudflare-workers')
         self.assertEqual(declaration['accountPath'], ['accountId'])
         self.assertEqual([r['kind'] for r in declaration['resources']], ['d1', 'kv'])
-        self.assertEqual([t['kind'] for t in declaration['targets']], ['worker', 'domain', 'worker', 'domain'])
+        self.assertEqual([t['kind'] for t in declaration['targets']], ['worker', 'domain', 'worker', 'domain', 'domain'])
+        self.assertEqual(declaration['targets'][-1]['path'], ['server', 'accountUrl'])
         settings = copy.deepcopy(declaration['defaults'])
         def assign(path, value):
             row = settings
@@ -62,7 +63,7 @@ class SpringBokTests(unittest.TestCase):
         self.temp = scratch('naccount-sba-test-')
         self.settings = {'accountId': '1' * 32, 'kvId': '2' * 32,
                          'database': {'name': 'naccount-test', 'id': '11111111-2222-3333-4444-555555555555'},
-                         'server': {'name': 'naccount-auth', 'url': 'https://auth.example.com', 'secretNames': []},
+                         'server': {'name': 'naccount-auth', 'url': 'https://auth.example.com', 'secretNames': [], 'accountUrl': ''},
                          'admin': {'name': 'naccount-admin', 'url': 'https://admin.example.com', 'spaClientId': '', 's2sClientId': ''},
                          'vars': {'SUPPORTED_LOCALES': ['en', 'zh']}}
         self.request = {'schemaVersion': 3, 'taskId': 'sba-test-01', 'action': 'deploy',
@@ -208,6 +209,42 @@ class SpringBokTests(unittest.TestCase):
             self.assertEqual(os.environ['SERVER_CLIENT_SECRET'], 'prior-value')
         self.assertEqual(calls, [(Path('server-release'), False), (Path('admin-release'), False)])
         self.assertEqual(status, 'deployed-unverified')
+
+    def test_branded_update_pins_both_workers_and_checks_rows_and_keys_after_publish(self):
+        self.settings['server']['accountUrl'] = 'https://account.example.com'
+        self.request['action'] = 'update'
+        before, after = {'user': 'before'}, {'user': 'after'}
+        for last_keys in ('same-fixture', 'changed-fixture'):
+            with self.subTest(last_keys=last_keys), ExitStack() as st:
+                stub = lambda obj, method, **kw: st.enter_context(patch.object(obj, method, **kw))
+                st.enter_context(patch.dict(os.environ, {'SBA_EXECUTE':'1','CLOUDFLARE_API_TOKEN':'fixture'}))
+                stub(sba, 'validated_request', return_value=self.request)
+                stub(sba, 'Stack')
+                stub(sba.deploy, 'build', side_effect=[Path('server-release'), Path('admin-release')])
+                owners = stub(sba.public_domains, 'preflight', side_effect=[{'old':'1'}, {'admin':'2'}])
+                admin = stub(sba, 'configure_admin', return_value=(self.settings, 'fixture'))
+                keys = stub(sba.repair, 'key_witness', side_effect=['same-fixture', last_keys])
+                stub(sba.lifecycle, 'export_snapshot', return_value={'createdAt': 1, 'witness': before})
+                stub(sba.deploy, 'cloud_api', return_value={'bookmark':'fixture'})
+                bootstrap = stub(sba.deploy, 'bootstrap_keys')
+                stub(sba.deploy, 'wrangler')
+                prove = stub(sba.lifecycle, 'prove_rows')
+                stub(portal, 'expected_rows_after_cutover', return_value=after)
+                publish = stub(sba.deploy, 'publish')
+                stub(sba, 'readiness', return_value=[])
+                if last_keys == 'same-fixture':
+                    _, checks, _ = sba.execute(self.request)
+                    self.assertIn({'id':'existing-keys-preserved', 'passed':True}, checks)
+                else:
+                    with self.assertRaisesRegex(StackError, 'key changed'): sba.execute(self.request)
+                bootstrap.assert_not_called()
+                self.assertEqual([c.args[1] for c in owners.call_args_list], ['server', 'admin'])
+                self.assertTrue(all(c.kwargs == {'must_exist':True} for c in owners.call_args_list))
+                self.assertTrue(all(c.kwargs == {'read_only':True} for c in admin.call_args_list))
+                self.assertEqual([c.args[1] for c in prove.call_args_list], [before, after])
+                self.assertEqual(keys.call_count, 2)
+                self.assertEqual([c.kwargs['expected_domains'] for c in publish.call_args_list],
+                                 [{'server': {'old':'1'}}, {'admin-panel': {'admin':'2'}}])
 
     def test_server_failure_stops_before_admin_and_does_not_replay(self):
         with patch.object(sba, 'validated_request', return_value=self.request), patch.dict(os.environ, {'SBA_EXECUTE': '1', 'CLOUDFLARE_API_TOKEN': 'test-only'}), \

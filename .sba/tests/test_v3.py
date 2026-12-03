@@ -239,7 +239,7 @@ class LifecycleTests(unittest.TestCase):
         source = copy.deepcopy(self.settings)
         source['database'] = {'name': 'source-db', 'id': 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'}
         source['kvId'] = '8' * 32
-        source['server'].update(name='source-auth', url='https://source-auth.example.com')
+        source['server'].update(name='source-auth', url='https://source-auth.example.com', accountUrl='https://account.example.com')
         source['admin'].update(name='source-admin', url='https://source-admin.example.com')
         email_row = {'key': 'target-email', 'kind': 'email-routing', 'accountId': source['accountId'],
                      'remoteId': 'email-routing:' + 'c' * 32, 'name': 'source-email'}
@@ -258,6 +258,14 @@ class LifecycleTests(unittest.TestCase):
             },
         }
         life.validate_context(request)
+        bad_brand = copy.deepcopy(request)
+        bad_brand['configuration']['server']['accountUrl'] = source['server']['accountUrl']
+        with self.assertRaises(StackError):
+            life.validate_context(bad_brand)
+        missing_source = copy.deepcopy(request)
+        missing_source['context']['source']['resources'] = [r for r in request['context']['source']['resources'] if r['key'] != 'target-4']
+        with self.assertRaises(StackError):
+            life.validate_context(missing_source)
         bad_preview = copy.deepcopy(request)
         bad_preview['context']['resources'] = bad_preview['context']['resources'] + [
             {**email_row, 'accountId': self.settings['accountId']}]

@@ -1,5 +1,7 @@
 # SpringBok 联合部署接入
 
+3.5.0 正式域名切换请先读 [同实例迁移与验收](README.md#350在原实例切换正式域名)。以下历史记录中的硬性地址、资源与版本仅对应各自当时的实例；不要将其当成当前生产配置。
+
 ## NACCOUNT-SBA-V3-S02：SpringBok OPT-01～OPT-08（`d591242`）契约对齐（2026-11-22）
 
 对照新版 SpringBok `main`（`d591242a9046e1583c29bce82b521acd3d83bea1`，含 `OPT-01`～`OPT-08` 及 `OPT-AUDIT-01`）完成 NAccount `.sba/` 全量复核与 `3.3.1` 适配：
@@ -148,8 +150,8 @@ OIDC/JWKS 与后台 HTTP 就绪，不冒充注册、邮件和数据保留的完�
 - Cloudflare 原生邮件 provider 已进入独立上游补丁提交
   `67c0882f81bb25cd2cfb8ff18dca25a83506b36f`，topic 为 `cloudflare-email`。
   已通过 `stack.py export` 和 `verify`，主仓库只保存补丁、bundle 和锁定信息。
-- `.sba/environments/cloudflare.production.json` 保存获准域名和持久资源 ID，
-  不含秘密；应用通过 `CLOUDFLARE_EMAIL` binding 发信，限制为指定发件地址。
+- 当时的 `.sba/environments/cloudflare.production.json` 保存的是早期环境，非当前 SpringBok 生产实例；3.5.0 已移除此可执行快照。当前资源身份只取自实例 `service-state.configuration`。
+  应用通过 `CLOUDFLARE_EMAIL` binding 发信，限制为指定发件地址。
   manifest 仅要求部署所需 `CLOUDFLARE_API_TOKEN`，不再要求未使用的 Resend 密钥。
 - 隔离源码中的 TypeScript 类型检查及邮件 provider 的 3 项 Vitest 测试通过；
   `.sba/tests` 29 项通过，源码 `git diff --check` 通过。错误或缺少 messageId 不报发送成功。
