@@ -83,7 +83,18 @@ S2S Basic 认证、PKCE、consent、MFA、账号活动状态和撤销校验未�
 - 原入口 `naccount.ps1 export`、`naccount.ps1 verify` 均退出 0。新 generation 为
   `4af2ff7570d01a4829b9bba9b7221c72a3963b636c9e29f7328fe32d401d6558`，共 18 patches。
   原 17 项补丁逐字节一致；官方 `main` 保持原基线。没有手改生成物。
-- 业务源码与原 164/164、TypeScript 通过回执的摘要一致，复用该有效结果，不重复空跑。
+- handler 与新增测试的提交 blob 摘要和原回执一致；既有 `other.test.ts` 在提交时由
+  Git 将 CRLF 规范化为 LF，仅换行不同。为绑定精确提交态，另以 `30d2338` 归档、
+  `OVERLAY=[]`（无工作区文件覆盖）执行同一 runner，164/164、网络 guard 和 TypeScript
+  均退出 0。回执为 `linshi/na340-candidate-p7ykrrhx/receipt.json`。
+  实际调用为：
+
+  ```powershell
+  python -u -c "import runpy,sys; m=runpy.run_path('scripts/validate_local_oidc.py'); m['main'].__globals__['OVERLAY']=[]; sys.argv=['scripts/validate_local_oidc.py','--label','candidate']; sys.exit(m['main']())"
+  ```
+
+- 导出后主仓库完整测试再次 120/120，通过退出码 0；回执和日志位于
+  `linshi/na340-push-dlb50za6/tests.json`、`unittest.log`。
 - GitHub 目标为 `aiaimimi0920/NAccount`。本次读回 `main` 的 `protected=false`、
   rulesets 为空；旧主干 `8dc2fc4` 的 CI run `46617438895` 中 Windows 通过、
   Melody Auth 作业失败，因此采用普通分支/PR 交付，不把本地通过当作 CI 已通过。
