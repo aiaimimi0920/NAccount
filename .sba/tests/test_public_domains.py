@@ -71,12 +71,31 @@ class PublicDomainTests(unittest.TestCase):
                     with self.assertRaises(StackError):
                         domains.preflight(self.settings, 'server', must_exist=True)
 
+    def test_prior_workers_dev_issuer_is_verified_but_never_owned_as_custom_domain(self):
+        worker = {'bindings': [{'name': 'DB', 'type': 'd1', 'id': 'db-fixture'},
+                               {'name': 'KV', 'type': 'kv_namespace', 'namespace_id': 'kv-fixture'},
+                               {'name': 'AUTH_SERVER_URL', 'text': 'https://auth-worker.team.workers.dev'}]}
+        for namespace, active, rows in [('team', True, []), ('other', True, []), ('team', False, []),
+                                        ('team', True, self.provider_rows())]:
+            with self.subTest(namespace=namespace, active=active, rows=rows), \
+                    patch('repair.domains', return_value=rows), patch.object(lifecycle, 'maybe_get', return_value=worker), \
+                    patch.object(deploy, 'cloud_api', side_effect=[{'subdomain': namespace}, {'enabled': active}]) as reads:
+                if namespace == 'team' and active and not rows:
+                    self.assertEqual(domains.preflight(self.settings, 'server', must_exist=True), {})
+                else:
+                    with self.assertRaises(StackError): domains.preflight(self.settings, 'server', must_exist=True)
+                self.assertEqual([call.args[1] for call in reads.call_args_list],
+                                 ['/workers/subdomain', '/workers/scripts/auth-worker/subdomain'])
+
     def test_does_not_replace_dns_or_retire_before_verified_rebind(self):
-        for mode in ('ok', 'dns-conflict', 'not-ready', 'id-changed', 'unexpected-binding'):
+        for mode in ('ok', 'dns-conflict', 'not-ready', 'id-changed', 'unexpected-binding', 'provider-alias'):
             self.rows = {self.old: 'a' * 32}
             before = self.rows.copy()
             writes = []
-            def api(_s, path, *, method, payload=None):
+            def api(_s, path, *, method='GET', payload=None):
+                if method == 'GET':
+                    self.assertEqual(path, '/workers/scripts/auth-worker/subdomain')
+                    return {'enabled': mode == 'provider-alias', 'previews_enabled': False}
                 writes.append(method)
                 if method == 'DELETE':
                     self.assertEqual(path, '/workers/domains/' + before[self.old])

@@ -10,12 +10,12 @@ def require(condition, detail):
         raise StackError('Public domain boundary: ' + detail)
 
 
-def hostname(origin):
+def hostname(origin, *, allow_workers_dev=False):
     require(isinstance(origin, str) and len(origin) <= 261, 'HTTPS origin required')
     host = urlsplit(origin).hostname
     require(host and origin == 'https://' + host and '.' in host and
             all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in host.split('.'))
-            and not host.endswith('.workers.dev'), 'canonical custom HTTPS origin required')
+            and (allow_workers_dev or not host.endswith('.workers.dev')), 'canonical HTTPS origin required')
     return host
 
 
@@ -62,9 +62,19 @@ def preflight(settings, role, *, must_exist=False):
         db, kv = bindings.get('DB', {}), bindings.get('KV', {})
         require(db.get('type') == 'd1' and (db.get('id') or db.get('database_id')) == settings['database']['id']
                 and kv.get('type') == 'kv_namespace' and kv.get('namespace_id') == settings['kvId'], 'auth storage drift')
-        issuer = hostname(bindings.get('AUTH_SERVER_URL', {}).get('text'))
+        issuer = hostname(bindings.get('AUTH_SERVER_URL', {}).get('text'), allow_workers_dev=True)
         old_entry = bindings.get('NACCOUNT_ENTRY_ORIGIN')
-        expected = {issuer, hostname(old_entry.get('text'))} if old_entry else {issuer}
+        expected = {hostname(old_entry.get('text'))} if old_entry else set()
+        if issuer.endswith('.workers.dev'):
+            # Provider-owned origins have no custom-domain ID and must never be deleted as one.
+            import cloudflare as deploy
+            namespace = deploy.cloud_api(settings, '/workers/subdomain').get('subdomain')
+            exposure = deploy.cloud_api(settings, '/workers/scripts/' + name + '/subdomain')
+            require(isinstance(namespace, str) and re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', namespace)
+                    and issuer == f'{name}.{namespace}.workers.dev' and exposure.get('enabled') is True,
+                    'provider-managed issuer is not this active Worker')
+        else:
+            expected.add(issuer)
         require(set(owned) == expected, 'live auth origins do not match current Worker bindings')
     else:
         # A placeholder or a differently bound admin cannot be used as evidence of ownership.
@@ -90,6 +100,9 @@ def bind(settings, role, before):
     if role == 'server':
         from public_readiness import wait_public
         wait_public(settings)
+        exposure = deploy.cloud_api(settings, '/workers/scripts/' + settings[role]['name'] + '/subdomain')
+        require(exposure.get('enabled') is False and exposure.get('previews_enabled') is False,
+                'provider-managed aliases are still enabled')
     for old in sorted(before.keys() - desired):
         # Never delete by hostname, or infer ownership from a name prefix. Read back the original ID again.
         require(inventory(settings, role, desired) == after, 'old domain ownership changed')
