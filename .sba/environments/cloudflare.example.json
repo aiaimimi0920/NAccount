@@ -8,6 +8,7 @@
   "server": {
     "name": "naccount-auth",
     "url": "https://auth.example.com",
+    "accountUrl": "https://account.example.com",
     "secretNames": ["RESEND_API_KEY"]
   },
   "admin": {

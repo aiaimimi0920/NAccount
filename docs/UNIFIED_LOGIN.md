@@ -1,5 +1,7 @@
 # 统一登录面板与应用接入
 
+正式域名、应用登记、验签、刷新/撤销与迁移清单以 [3.5.0 公网接入](PUBLIC_INTEGRATION.md) 为准。以下 3.2.8 发布记录仅说明该版本当时的上线状态。
+
 ## 状态与范围
 
 2026-10-24：3.2.8 已通过 SpringBok 更新原生产实例并完成独立可用性验证。
@@ -43,12 +45,12 @@ HTTP(S) 回调只显示 origin，不展示路径、查询内容或凭据。组�
 
 ## 框架无关的发起示例
 
-下面仅示范“发起交易”这一段，不是完整 SDK。示例域名和 client 必须换成部署与登记的实际值。
+下面仅示范“发起交易”这一段，不是完整 SDK。issuer 是正式域名；应用域名和 client 必须换成登记的实际值。
 同一应用的已验证 OIDC 客户端库也可以继续使用 discovery 暴露的旧 authorize endpoint。
 
 ```javascript
 const config = {
-  issuer: 'https://your-naccount.example.com',
+  issuer: 'https://auth.aiaimimi.com',
   clientId: 'your-registered-spa-client-id',
   redirectUri: 'https://your-app.example.com/auth/callback',
 }
@@ -96,7 +98,7 @@ async function startLogin(screen) {
    最长 10 分钟有效期（拒绝异常未来时间）。校验成功或确定失败后消费本地交易，禁止重复处理。
    用 `history.replaceState` 去掉回调中的 code/state/error，避免进入日志和后续 referrer。
 3. 向 `${issuer}/oauth2/v1/token` POST `application/x-www-form-urlencoded`：
-   `grant_type=authorization_code&code=...&code_verifier=...`。服务端除校验授权码与 PKCE 外，
+   `grant_type=authorization_code&code=...&code_verifier=...&client_id=...&redirect_uri=...`。服务端除校验授权码与 PKCE 外，
    当请求体传入 `client_id` 或 `redirect_uri` 时也会与授权请求精确比对（不一致即拒绝），
    同时保留不传这两个可选字段的既有客户端兼容。客户端仍须完成本地 `state`/交易核验。
 4. 用户 API 使用 Access Token（支持 `GET` 与 `POST` `${issuer}/oauth2/v1/userinfo`），不使用 ID Token 充当 bearer。

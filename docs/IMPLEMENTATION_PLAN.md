@@ -1,5 +1,12 @@
 # 初始工程落地范围
 
+## 3.5.0 公网域名迁移（2026-12-03，应用侧已本地验证，生产未切换）
+
+- 对应用和用户分别提供唯一 issuer `auth.aiaimimi.com` 与品牌入口 `account.aiaimimi.com`；原实例、后台和账号存储不变。给接入方使用的合同见[公网开发文档](PUBLIC_INTEGRATION.md)，操作者使用[同实例迁移说明](../.sba/README.md)。
+- 双端依赖安装、TypeScript、生产构建及 Wrangler dry-run 已通过。实际认证 bundle 在本地 workerd 的合成 D1/KV 上验证了固定跳转、域名隔离、真实静态文件字节、discovery、JWKS、门户回调和管理 API 匿名拒绝。这不是线上 DNS/TLS、真实账号登录或邮件验收。
+- 原 Linux CI 有 9 条 scope 断言仍假设 SQLite 没有 `0052` 登记的两个 Loom scope。第 19 项补丁只修正测试夹具和期望，不修改生产授权、迁移或 PostgreSQL 预期；原 18 项补丁逐字节不变。修正版 scope 用例本地 `22/22`、服务端 TypeScript 与栈 `verify` 通过。
+- 原平台对改变既有实例的认证地址返回 `409 declaration-incompatible`，本次探测未提交部署。下一步须先发布平台的受控域名变更能力，再对原实例更新、独立 verify 并核对原数据与密钥；此前不要让生产应用切换 issuer。
+
 ## 3.4.0 本地 OIDC 回归（2026-12-03，已授权提交，未部署）
 
 - 按 EasyEmail 依赖核对标准 authorize、合成登记 callback/logout return、PKCE、刷新、撤销与 SSO。

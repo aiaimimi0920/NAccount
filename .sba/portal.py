@@ -6,6 +6,27 @@ CLIENT_NAME = 'NAccount User Portal (SPA)'
 SCOPES = {'openid', 'profile', 'offline_access'}
 
 
+def expected_rows_after_cutover(settings, witness, query):
+    """Keep the original witness, except for the one authorized redirectUris cell in the portal row."""
+    from lifecycle import row_digest, sql_name
+    app = witness.get('app', {})
+    columns = app.get('columns', [])
+    if 'redirectUris' not in columns:
+        raise StackError('Portal table missing from original witness')
+    original = query(settings, 'SELECT ' + ','.join(map(sql_name, columns)) +
+                     ' FROM app WHERE name=? AND clientId=? AND type=? AND isActive=1 AND deletedAt IS NULL',
+                     [CLIENT_NAME, CLIENT_ID, 'spa'])
+    if len(original) != 1:
+        raise StackError('Active portal row not found in current database')
+    old = row_digest([original[0][col] for col in columns])
+    rows = list(app['rows'])
+    if rows.count(old) != 1:
+        raise StackError('Portal row changed since original backup')
+    after = {**original[0], 'redirectUris': settings['server']['url'] + '/account'}
+    rows[rows.index(old)] = row_digest([after[col] for col in columns])
+    return {**witness, 'app': {**app, 'rows': rows}}
+
+
 def configure(settings, query, *, preview=False, read_only=False):
     rows = query(settings, 'SELECT id,name,type,clientId,redirectUris,isActive,deletedAt FROM app WHERE name=? OR clientId=?', [CLIENT_NAME, CLIENT_ID])
     if len(rows) != 1 or any(rows[0].get(k) != v for k, v in {'name': CLIENT_NAME, 'type': 'spa', 'clientId': CLIENT_ID, 'deletedAt': None}.items()):

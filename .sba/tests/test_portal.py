@@ -6,8 +6,10 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 import portal
-from stack import ROOT, StackError
+import lifecycle
+from stack import ROOT, StackError, scratch
 
 
 class PortalTests(unittest.TestCase):
@@ -69,3 +71,24 @@ class PortalTests(unittest.TestCase):
         self.db.execute('UPDATE app SET redirectUris=? WHERE clientId=?', ['https://auth.example.test/account', portal.CLIENT_ID])
         portal.configure(self.settings, self.query, read_only=True)
         self.assertEqual(self.writes, [])
+
+    def test_cutover_witness_permits_only_exact_portal_callback_not_data_loss(self):
+        source = scratch('naccount-portal-witness-') / 'before.sql'
+        source.write_text('\n'.join(self.db.iterdump()), encoding='utf-8')
+        before = lifecycle.snapshot_witness(source)
+        expected = portal.expected_rows_after_cutover(self.settings, before, self.query)
+        self.assertNotEqual(before['app']['rows'], expected['app']['rows'])
+        portal.configure(self.settings, self.query)
+        with patch_query(self.db):
+            lifecycle.prove_rows(self.settings, expected)
+            self.db.execute("UPDATE app SET name='changed' WHERE clientId='admin-spa'")
+            with self.assertRaisesRegex(StackError, 'changed or lost'):
+                lifecycle.prove_rows(self.settings, expected)
+        with self.assertRaisesRegex(StackError, 'changed since original'):
+            portal.expected_rows_after_cutover(self.settings, before, self.query)
+
+
+def patch_query(db):
+    from unittest.mock import patch
+    return patch.object(lifecycle, 'query', side_effect=lambda _s, sql, params=None:
+                        [dict(row) for row in db.execute(sql, params or [])])
