@@ -62,6 +62,17 @@ class PortalTests(unittest.TestCase):
         with self.assertRaisesRegex(StackError, 'uncertain'): portal.configure(self.settings, no_write)
         self.assertEqual(len(self.writes), 1)
 
+    def test_repair_only_replaces_its_expected_original_redirect_once(self):
+        old = 'https://old.example.test/account'
+        with self.assertRaisesRegex(StackError, 'Original portal callback'):
+            portal.configure(self.settings, self.query, previous_redirect=old)
+        self.assertEqual(self.writes, [])
+        self.db.execute('UPDATE app SET redirectUris=? WHERE clientId=?', [old, portal.CLIENT_ID])
+        portal.configure(self.settings, self.query, previous_redirect=old)
+        with self.assertRaisesRegex(StackError, 'Original portal callback'):
+            portal.configure(self.settings, self.query, previous_redirect=old)
+        self.assertEqual(len(self.writes), 1)
+
     def test_read_only_repair_never_rewrites_missing_or_additional_callbacks(self):
         for value in ['', 'https://auth.example.test/account,https://other.example.test/callback']:
             self.db.execute('UPDATE app SET redirectUris=? WHERE clientId=?', [value, portal.CLIENT_ID])

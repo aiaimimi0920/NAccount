@@ -1,5 +1,14 @@
 # Cloudflare 部署与更新
 
+## 3.5.1：恢复一次写入前失败的域名切换
+
+3.5.0 的原 `update`（`dc-3738332138b6419db1868b358c5f31aa`，run `47115160239`）回执为 `failed / NACCOUNT_CONFIGURATION_FAILED`，仅有 `cloud-writes-not-started`。原两个 Worker 的域名绑定 ID 实为 40 位小写十六进制；现在单独接受 32 或 40 位域名绑定 ID，不改变账户、Zone、D1 或 KV 标识规则。原失败回执保留。
+
+- 只从原实例发起 `repair/public-domain-cutover`。由平台重新核验父回执，应用固定父任务、run、两个摘要、父 SHA、完整目标配置摘要和补丁栈；普通 `update`、其他配置错误或已部分发布的现场不能借此重试。仅授予 `CLOUDFLARE_API_TOKEN`，不授予初始化密码。
+- 先只读核对两个活动 Worker 的原版本、原精确绑定 ID、D1/KV、后台与门户回调、已应用迁移清单、schema 和三项既有密钥。构建双端并取 D1 导出与 Time Travel 点；再次核对无漂移后，才允许修改门户自身那一项回调和发布到原 Worker。**不执行 `d1 migrations apply`、不重置管理员、不初始化/轮换密钥。**
+- 新入口通过匿名检查后才按原 ID 撤下旧域；后台域及其绑定 ID 必须不变。发布后再次核对原数据（唯一预期变化为门户回调）、schema、关键材料及活动绑定，再从修复任务单独发起 `verify`。后台可能返回 `admin-access-gated`：仅表示返回了该后台已知的 Access 登录挑战，**不等于**看到了后台页面或已登录；管理 API 匿名拒绝单独验证。
+- 任一写后状态不明，停下对账；不复制账号库、不改 DNS、不重置任务，不自动回滚。回退须从保留的旧版本、当前 Worker/绑定和备份重新立案，协调门户回调与两个 Worker（见下一节）。应用接入合同不因这项编排修复而变化。
+
 ## 3.5.0：在原实例切换正式域名
 
 `server.url` 是唯一 issuer；可选的 `server.accountUrl` 是同一个认证 Worker 的另一个受管 domain target，只提供用户入口。该字段省略或 `""` 表示没有品牌域，不得从生产继承到预演。后台 Worker、后台地址和发信域独立于这两个公开入口。接入方使用[新版开发文档](../docs/PUBLIC_INTEGRATION.md)。

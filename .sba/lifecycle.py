@@ -139,6 +139,14 @@ def export_snapshot(settings, directory: Path):
     raise StackError('D1 export timed out; do not replay mutations')
 
 
+def record_recovery_point(settings, snapshot):
+    recovery = deploy.cloud_api(settings, f"/d1/database/{settings['database']['id']}/time_travel/bookmark")
+    require(isinstance(recovery.get('bookmark'), str) and 0 < len(recovery['bookmark']) <= 256)
+    # No account data or credentials in the recovery reference; the SQL export stays private.
+    print('NACCOUNT_D1_RECOVERY_POINT ' + json.dumps({'databaseId': settings['database']['id'],
+          'bookmark': recovery['bookmark'], 'createdAt': snapshot['createdAt'], 'minimumWindowDays': 7}))
+
+
 TRANSIENT_TABLES = {
     'naccount_security_limit',
     'naccount_otp_use',

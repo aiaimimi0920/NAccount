@@ -27,13 +27,15 @@ def expected_rows_after_cutover(settings, witness, query):
     return {**witness, 'app': {**app, 'rows': rows}}
 
 
-def configure(settings, query, *, preview=False, read_only=False):
+def configure(settings, query, *, preview=False, read_only=False, previous_redirect=None):
     rows = query(settings, 'SELECT id,name,type,clientId,redirectUris,isActive,deletedAt FROM app WHERE name=? OR clientId=?', [CLIENT_NAME, CLIENT_ID])
     if len(rows) != 1 or any(rows[0].get(k) != v for k, v in {'name': CLIENT_NAME, 'type': 'spa', 'clientId': CLIENT_ID, 'deletedAt': None}.items()):
         raise StackError('Unique migrated portal client required')
     row = rows[0]
     if row['isActive'] != 1 and not preview:
         raise StackError('Portal client is disabled; refusing to reactivate')
+    if previous_redirect is not None and row['redirectUris'] != previous_redirect:
+        raise StackError('Original portal callback changed before cutover')
     grants = query(settings, 'SELECT scope.name,scope.type FROM scope JOIN app_scope ON scope.id=app_scope.scopeId WHERE app_scope.appId=? AND app_scope.deletedAt IS NULL AND scope.deletedAt IS NULL', [row['id']])
     if len(grants) != 3 or {(g['name'], g['type']) for g in grants} != {(name, 'spa') for name in SCOPES}:
         raise StackError('Portal must have exactly the three ordinary-user scopes')

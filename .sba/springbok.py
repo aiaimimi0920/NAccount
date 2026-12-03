@@ -212,10 +212,7 @@ def execute(value: dict, root: Path = ROOT, *, on_stage=lambda _stage, _writes: 
         source = deploy.config(staging / 'snapshot-source.json', 'server')
         snapshot = lifecycle.export_snapshot(source, staging)
         if not preview:
-            recovery = deploy.cloud_api(settings, f"/d1/database/{settings['database']['id']}/time_travel/bookmark")
-            lifecycle.require(isinstance(recovery.get('bookmark'), str) and 0 < len(recovery['bookmark']) <= 256)
-            # 恢复点不含凭据或业务内容，写入 GitHub runner 日志，SQL 仅留私有临时目录。
-            print('NACCOUNT_D1_RECOVERY_POINT ' + json.dumps({'databaseId': settings['database']['id'], 'bookmark': recovery['bookmark'], 'createdAt': snapshot['createdAt'], 'minimumWindowDays': 7}))
+            lifecycle.record_recovery_point(settings, snapshot)
         else:
             lifecycle.require(not lifecycle.query(settings, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'"), 'Preview database must be empty')
             on_stage('copy', True)

@@ -3,6 +3,7 @@ import json
 import re
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from portal import CLIENT_ID
@@ -89,15 +90,23 @@ def wait_public(settings):
 
 
 def check_admin(settings):
-    # The admin root can be a public localized shell. A shell alone is not proof of authorization.
+    # A shell, an Access challenge, and authorization to read user data are separate observations.
     origin = settings['admin']['url']
+    first_check = 'admin-http-ready'
     status, headers, _ = probe(origin, 'HEAD')
     if status in (301, 302, 303, 307, 308):
         location = headers.get('Location')
-        require(isinstance(location, str) and location in {f'/{lang}' for lang in settings['vars'].get('SUPPORTED_LOCALES', ['en', 'fr'])},
-                'unexpected admin landing redirect')
-        status, _, _ = probe(origin + location, 'HEAD')
-    require(status == 200, 'admin landing')
+        target = urlsplit(location or '')
+        if (origin == 'https://naccount-admin.yamiyu.com' and status == 302 and target.scheme == 'https'
+                and target.netloc == 'aiaimimi.cloudflareaccess.com' and not target.fragment
+                and target.path == '/cdn-cgi/access/login/naccount-admin.yamiyu.com'):
+            first_check = 'admin-access-gated'  # Do not follow the login page or claim an admin session.
+        else:
+            require(location in {f'/{lang}' for lang in settings['vars'].get('SUPPORTED_LOCALES', ['en', 'fr'])},
+                    'unexpected admin landing redirect')
+            status, _, _ = probe(origin + location, 'HEAD')
+    if first_check == 'admin-http-ready':
+        require(status == 200, 'admin landing')
     status, _, _ = probe(settings['server']['url'] + '/api/v1/users', 'HEAD')
     require(status in (401, 403), 'anonymous admin API must be denied')
-    return [{'id': key, 'passed': True} for key in ('admin-http-ready', 'anonymous-admin-api-denied')]
+    return [{'id': key, 'passed': True} for key in (first_check, 'anonymous-admin-api-denied')]
