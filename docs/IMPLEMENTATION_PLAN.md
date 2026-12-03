@@ -1,12 +1,17 @@
 # 初始工程落地范围
 
-## 3.5.x 公网域名迁移（2026-12-03）
+<a id="public-cutover-receipt"></a>
+
+## 3.5.x 公网域名迁移（2026-12-03，生产已切换）
 
 - 对应用和用户分别提供唯一 issuer `auth.aiaimimi.com` 与品牌入口 `account.aiaimimi.com`；原实例、后台和账号存储不变。给接入方使用的合同见[公网开发文档](PUBLIC_INTEGRATION.md)，操作者使用[同实例迁移说明](../.sba/README.md)。
 - 双端依赖安装、TypeScript、生产构建及 Wrangler dry-run 已通过。实际认证 bundle 在本地 workerd 的合成 D1/KV 上验证了固定跳转、域名隔离、真实静态文件字节、discovery、JWKS、门户回调和管理 API 匿名拒绝。这不是线上 DNS/TLS、真实账号登录或邮件验收。
 - 原 Linux CI 有 9 条 scope 断言仍假设 SQLite 没有 `0052` 登记的两个 Loom scope。第 19 项补丁只修正测试夹具和期望，不修改生产授权、迁移或 PostgreSQL 预期；原 18 项补丁逐字节不变。修正版 scope 用例本地 `22/22`、服务端 TypeScript 与栈 `verify` 通过。
 - SpringBok #170 已增加同实例域名迁移能力。3.5.0 原任务 `dc-3738332138b6419db1868b358c5f31aa` 在 Cloudflare 40 位域绑定 ID 的预检处失败；run `47115160239` 正式回执确认 `cloud-writes-not-started`。失败后读回：旧 issuer 和 JWKS 仍在，后台域、两个原 Worker 和 D1/KV 均未换。服务状态中 3.5.0 指的是该失败任务的**目标**，不是生产已切换。
-- 3.5.1 为上述固定回执提供正式 `repair`，不重放 `update`，不增加数据库迁移。代码合并、生产修复、独立 `verify` 和真实账号登录分别记账；在看到生产修复与核验回执前不要让应用切换 issuer。
+- **原实例已切换。** 生产代码为 `f7b95e236164495d726835b5347dfff9d978af79`（[NAccount #31](https://github.com/aiaimimi0920/NAccount/pull/31)）。既有实例 `dc-082d9d6d909a46c6b41cd149e0de729d` 的受限修复 `dc-6b60c2675c384bf780f32f212bacff05` [run 47120812139](https://github.com/aiaimimi0920/SpringBok/actions/runs/47120812139) 成功，12 项检查通过。包括 D1 备份、原数据及 schema、原三项密钥、资源与域名核验；未重建资源、执行 schema 迁移或重置用户。历史父任务仍为失败。
+- **独立验证。** 同一 SHA 上的 `verify` 任务 `dc-a12e692ed8ee439cafe8be1a3c6aeddc` [run 47121700895](https://github.com/aiaimimi0920/SpringBok/actions/runs/47121700895) 成功，6 项检查通过。后台 `naccount-admin.yamiyu.com` 的绑定 ID 未变，外部探针看到该后台的 Access 登录挑战，匿名管理 API 被拒绝。这不是已登录管理员的业务验收。
+- **公网与提供方复核（北京时间 2026-12-03 22:02）。** 新 issuer 返回 `S256`、`RS256` 及 `client_secret_basic` / `none`；切换前后公开 JWKS 相同（对排序的 `kid:n:e` 行计算 SHA-256：`f2a8c314c3a4dbeb5067433eccc4a0ba94eefba1fb023474564c308f82e5324e`）。品牌入口的 GET/HEAD 都只返回 `302 Location: https://auth.aiaimimi.com/account#`，无 `Set-Cookie`、不转发查询；真实门户 HTML、JS 和新回调可用。Cloudflare 回读认证 Worker 只绑定 `account` 和 `auth`，仍使用原 D1/KV，两个 Worker 的 `workers.dev` 与预览别名均关闭。旧域绑定已撤；Cloudflare 和 Google 公共解析对其 `A`、`AAAA`、`CNAME`、`HTTPS` 都返回无记录（`NOERROR/NODATA`，不是 `NXDOMAIN`）。
+- **未验范围。** 本次没有使用真实用户凭据，未替各产品做回调登记、交互式登录、Passkey 重登记、邮件实际送达或 Google/GitHub 实际授权。各接入方见[新版开发文档](PUBLIC_INTEGRATION.md)。
 
 ## 3.4.0 本地 OIDC 回归（2026-12-03，已授权提交，未部署）
 

@@ -4,7 +4,7 @@
 
 仓库包含认证服务、管理员后台及 NAccount 定制补丁与 SBA 部署编排。各功能的源码、验证和发布状态分别记录，不以构建或管理员登录成功代表全部账号业务已经交付。
 
-**应用接入从这里开始：[NAccount 公网开发文档（可直接交给其他 AI）](docs/PUBLIC_INTEGRATION.md)。** 3.5.0 的域名合同为 `account.aiaimimi.com`（用户入口）和 `auth.aiaimimi.com`（唯一 OIDC issuer）。先按文档检查线上状态，不以仓库版本代替已切换回执。
+**应用接入从这里开始：[NAccount 公网开发文档（可直接交给其他 AI）](docs/PUBLIC_INTEGRATION.md)。** 生产已于 2026-12-03 切换到 3.5.1：`account.aiaimimi.com` 是用户入口，`https://auth.aiaimimi.com` 是唯一 OIDC issuer。可查阅[生产切换与独立核验回执](docs/IMPLEMENTATION_PLAN.md#public-cutover-receipt)。
 
 普通用户门户运行在认证服务的 `/account`，部署编排为它配置独立 SPA client。Google/GitHub、邮件和短信取决于实际 provider 配置。发布状态与验证边界见 [开发计划](docs/IMPLEMENTATION_PLAN.md)、[用户中心](docs/USER_CENTER.md) 和 [认证语言](docs/AUTHENTICATION_LOCALE.md)。
 
