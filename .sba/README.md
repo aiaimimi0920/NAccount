@@ -1,5 +1,17 @@
 # Cloudflare 部署与更新
 
+## 3.6.0 候选：浏览器会话与迁移门禁
+
+- 仅通过 SpringBok `update` 更新原实例，不变更域名、Worker 名、D1、KV、发信配置或密钥。候选
+  新增 `0054_naccount_browser_session.sql`，只建会话表及索引，不回填旧账号。功能和回退边界见
+  [账号系统对标](../docs/ACCOUNT_SYSTEM_BENCHMARK.md#部署与回退)。
+- 更新前从当前 `service-state` 核对原实例、当前任务和资源。以固定 SHA 构建中自带的迁移清单为准：
+  构建内必须包含 `0054`，原库的 `d1_migrations` 必须是该清单的非空连续前缀；创建导出及 Time Travel 恢复点后再次核对。
+  预演只在独立库写入，并要求复制后的迁移账本与源端匹配。
+- 应用迁移后、发布 Worker 前，读回完整迁移账本，并只读检查会话表所需列及索引存在。
+  `migration-verified` 不等于用户登录成功。写前不匹配直接终止；迁移已尝试后的异常保留 `unknown`，
+  不自动重试或回滚。发布成功后另行执行 SpringBok `verify`，再做真实登录与远端退出验收。
+
 ## 3.5.1：恢复一次写入前失败的域名切换
 
 3.5.0 的原 `update`（`dc-3738332138b6419db1868b358c5f31aa`，run `47115160239`）回执为 `failed / NACCOUNT_CONFIGURATION_FAILED`，仅有 `cloud-writes-not-started`。原两个 Worker 的域名绑定 ID 实为 40 位小写十六进制；现在单独接受 32 或 40 位域名绑定 ID，不改变账户、Zone、D1 或 KV 标识规则。原失败回执保留。

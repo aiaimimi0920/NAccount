@@ -86,6 +86,76 @@ class LifecycleTests(unittest.TestCase):
         path=self.directory/'unsafe.sql';path.write_text("ATTACH DATABASE 'outside.db' AS bad;", encoding='utf-8')
         with self.assertRaises(sqlite3.DatabaseError): life.snapshot_witness(path)
 
+    def test_browser_session_churn_and_preview_cleanup_preserve_accounts(self):
+        path = self.directory / 'sessions.sql'
+        sql = ("CREATE TABLE user(id INTEGER PRIMARY KEY);INSERT INTO user VALUES(1);"
+               "CREATE TABLE naccount_browser_session(id TEXT PRIMARY KEY, userId INTEGER REFERENCES user(id));"
+               "INSERT INTO naccount_browser_session VALUES('live',1);")
+        path.write_text(sql, encoding='utf-8')
+        witness = life.snapshot_witness(path)
+        self.assertEqual(set(witness), {'user'})
+        with sqlite3.connect(':memory:') as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(sql)
+            def query(_settings, statement, params=None):
+                self.assertIs(_settings, self.settings)
+                return [dict(row) for row in db.execute(statement, params or [])]
+            with patch.object(life, 'query', side_effect=query):
+                life.clear_preview_browser_sessions(self.settings)
+                self.assertFalse(query(self.settings, 'SELECT * FROM naccount_browser_session'))
+                life.prove_rows(self.settings, witness, exact=True)
+
+    def test_migration_manifest_requires_contiguous_unique_file_numbers(self):
+        folder = self.directory / 'source/server/migrations/sqlite'
+        folder.mkdir(parents=True)
+        with self.assertRaises(StackError):
+            life.release_migrations(self.directory)
+        (folder / '0053_fixture.sql').touch()
+        with self.assertRaises(StackError):
+            life.release_migrations(self.directory)
+        previous = [f'{n:04d}_fixture.sql' for n in range(1, 54)]
+        for name in previous[:-1]:
+            (folder / name).touch()
+        with self.assertRaisesRegex(StackError, 'missing the browser session migration'):
+            life.release_migrations(self.directory)
+        (folder / '0054_naccount_browser_session.sql').touch()
+        self.assertEqual(life.release_migrations(self.directory), [*previous, '0054_naccount_browser_session.sql'])
+        (folder / '0002_duplicate.sql').touch()
+        with self.assertRaises(StackError):
+            life.release_migrations(self.directory)
+
+    def test_migration_history_and_session_schema_are_read_from_sqlite(self):
+        expected = ['0001_fixture.sql', '0054_naccount_browser_session.sql']
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.execute('CREATE TABLE d1_migrations(id INTEGER PRIMARY KEY, name TEXT)')
+
+        def query(_settings, sql, params=None):
+            return [dict(row) for row in db.execute(sql, params or [])]
+
+        with patch.object(life, 'query', side_effect=query):
+            for names in ([], expected[::-1], expected[:1] * 2, [*expected, '0055_future.sql']):
+                with self.subTest(names=names):
+                    db.execute('DELETE FROM d1_migrations')
+                    db.executemany('INSERT INTO d1_migrations(name) VALUES(?)', [(name,) for name in names])
+                    with self.assertRaisesRegex(StackError, 'history diverges'):
+                        life.check_migrations(self.settings, expected)
+            db.execute('DELETE FROM d1_migrations')
+            db.execute('INSERT INTO d1_migrations(name) VALUES(?)', expected[:1])
+            self.assertEqual(life.check_migrations(self.settings, expected), expected[:1])
+            with self.assertRaisesRegex(StackError, 'incomplete'):
+                life.check_migrations(self.settings, expected, complete=True)
+            db.execute('INSERT INTO d1_migrations(name) VALUES(?)', expected[1:])
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'no such table'):
+                life.check_migrations(self.settings, expected, complete=True)
+            db.execute('CREATE TABLE naccount_browser_session(id,userId,securityVersion,browser,platform,createdAt,expiresAt,revokedAt)')
+            with self.assertRaisesRegex(StackError, 'missing required indexes'):
+                life.check_migrations(self.settings, expected, complete=True)
+            db.execute('CREATE INDEX idx_browser_session_owner ON naccount_browser_session(userId)')
+            db.execute('CREATE INDEX idx_browser_session_expiry ON naccount_browser_session(expiresAt)')
+            self.assertEqual(life.check_migrations(self.settings, expected, complete=True), expected)
+
     def test_export_polls_downloads_same_bytes_without_forwarding_credentials(self):
         payload=b'CREATE TABLE user(id INTEGER);INSERT INTO user VALUES(7);'
         calls=[]
@@ -153,7 +223,9 @@ class LifecycleTests(unittest.TestCase):
             'resources':[{'key':k,'kind':t,'accountId':a,'remoteId':i,'name':k} for k,t,a,i in sorted(life.inventory(source))]}}
         source_db=sqlite3.connect(':memory:');target_db=sqlite3.connect(':memory:')
         for db in (source_db,target_db):db.row_factory=sqlite3.Row
-        source_db.executescript("""CREATE TABLE user(id INTEGER PRIMARY KEY,email TEXT);INSERT INTO user VALUES(1,'retained@example.invalid');
+        source_db.executescript("""CREATE TABLE d1_migrations(id INTEGER PRIMARY KEY,name TEXT);
+        INSERT INTO d1_migrations VALUES(1,'0001_fixture.sql');
+        CREATE TABLE user(id INTEGER PRIMARY KEY,email TEXT);INSERT INTO user VALUES(1,'retained@example.invalid');
         CREATE TABLE app(id INTEGER PRIMARY KEY,name TEXT,type TEXT,isActive INTEGER,deletedAt TEXT,clientId TEXT,secret TEXT,redirectUris TEXT);
         INSERT INTO app VALUES(1,'Admin Panel (SPA)','spa',1,NULL,'spa-id','','https://source-admin.example.com/en/dashboard');
         INSERT INTO app VALUES(2,'Admin Panel (S2S)','s2s',1,NULL,'s2s-id','source-secret','');
@@ -170,7 +242,8 @@ class LifecycleTests(unittest.TestCase):
         def wrangler(_source,_role,args,*_args,**_kwargs):
             if args[1]=='execute':target_db.executescript(path.read_text())
             elif args[1]=='migrations':
-                target_db.executescript("""ALTER TABLE user ADD COLUMN migrated INTEGER DEFAULT 1;
+                target_db.executescript("""INSERT INTO d1_migrations VALUES(2,'0002_fixture.sql');
+                ALTER TABLE user ADD COLUMN migrated INTEGER DEFAULT 1;
                 INSERT INTO app VALUES(4,'NAccount User Portal (SPA)','spa',1,NULL,'naccount-user-portal','','');
                 CREATE TABLE scope(id INTEGER PRIMARY KEY,name TEXT,type TEXT,deletedAt TEXT);
                 INSERT INTO scope VALUES(1,'openid','spa',NULL),(2,'profile','spa',NULL),(3,'offline_access','spa',NULL);
@@ -187,7 +260,9 @@ class LifecycleTests(unittest.TestCase):
                     patch.object(sba.deploy,'build',side_effect=[self.directory/'server',self.directory/'admin']), \
                     patch.object(sba.deploy,'cloud_api',side_effect=api),patch.object(sba.deploy,'wrangler',side_effect=wrangler), \
                     patch.object(sba.deploy,'bootstrap_keys',return_value={'state':'initialized'}),patch.object(sba.deploy,'publish',side_effect=publish), \
-                    patch.object(life,'export_snapshot',return_value=snapshot),patch.object(life,'isolation_checks'),patch.object(sba,'readiness',return_value=[]):
+                    patch.object(life,'export_snapshot',return_value=snapshot),patch.object(life,'isolation_checks'), \
+                    patch.object(life,'release_migrations',return_value=['0001_fixture.sql','0002_fixture.sql']), \
+                    patch.object(sba,'readiness',return_value=[]):
                 status,checks,result=sba.execute(request)
             self.assertEqual(status,'deployed-unverified');self.assertEqual(len(published),2)
             self.assertEqual('\n'.join(source_db.iterdump()),original)

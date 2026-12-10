@@ -60,6 +60,12 @@ class SpringBokTests(unittest.TestCase):
         unused = patch.object(sba.lifecycle, 'require_unused_workers')
         unused.start()
         self.addCleanup(unused.stop)
+        release_migrations = patch.object(sba.lifecycle, 'release_migrations', return_value=['0001_fixture.sql', '0002_fixture.sql'])
+        release_migrations.start()
+        self.addCleanup(release_migrations.stop)
+        history = patch.object(sba.lifecycle, 'check_migrations', return_value=['0001_fixture.sql'])
+        history.start()
+        self.addCleanup(history.stop)
         self.temp = scratch('naccount-sba-test-')
         self.settings = {'accountId': '1' * 32, 'kvId': '2' * 32,
                          'database': {'name': 'naccount-test', 'id': '11111111-2222-3333-4444-555555555555'},
@@ -203,12 +209,42 @@ class SpringBokTests(unittest.TestCase):
                 patch.object(sba.deploy, 'bootstrap_keys') as bootstrap, patch.object(sba.deploy, 'publish', side_effect=publish), \
                 patch.object(sba, 'configure_admin', return_value=(self.settings, 'private-test-value')), \
                 patch.object(sba, 'readiness', return_value=[]):
-            status, _, _ = sba.execute(self.request)
+            status, checks, _ = sba.execute(self.request)
             bootstrap.assert_not_called()
             stack.return_value.initialize.assert_called_once()
             self.assertEqual(os.environ['SERVER_CLIENT_SECRET'], 'prior-value')
         self.assertEqual(calls, [(Path('server-release'), False), (Path('admin-release'), False)])
         self.assertEqual(status, 'deployed-unverified')
+        self.assertIn({'id': 'migration-verified', 'passed': True}, checks)
+
+    def test_update_stops_at_migration_boundary_without_publishing(self):
+        self.request['action'] = 'update'
+        original = ['0001_fixture.sql']
+        for results, last_stage, apply_count in (
+            ([StackError('Divergent migration history')], ('migration-preflight', False), 0),
+            ([original, original + ['0002_fixture.sql']], ('migration-preflight', False), 0),
+            ([original, original, StackError('Migration incomplete')], ('migration-verification', True), 1),
+        ):
+            with self.subTest(last_stage=last_stage, results=results), ExitStack() as st:
+                stub = lambda obj, method, **kw: st.enter_context(patch.object(obj, method, **kw))
+                st.enter_context(patch.dict(os.environ, {'SBA_EXECUTE': '1', 'CLOUDFLARE_API_TOKEN': 'fixture'}))
+                stub(sba, 'validated_request', return_value=self.request)
+                stub(sba, 'Stack')
+                stub(sba.deploy, 'build', return_value=Path('server-release'))
+                stub(sba.lifecycle, 'export_snapshot', return_value={'witness': {}})
+                stub(sba.lifecycle, 'record_recovery_point')
+                stub(sba.lifecycle, 'check_migrations', side_effect=results)
+                wrangler = stub(sba.deploy, 'wrangler')
+                publish = stub(sba.deploy, 'publish')
+                stages = []
+                with self.assertRaises(StackError):
+                    sba.execute(self.request, on_stage=lambda *stage: stages.append(stage))
+                self.assertEqual(stages[-1], last_stage)
+                self.assertEqual(wrangler.call_count, apply_count)
+                if apply_count:
+                    self.assertEqual(wrangler.call_args.args[2], ['d1', 'migrations', 'apply', 'DB', '--remote'])
+                self.portal_configuration.assert_not_called()
+                publish.assert_not_called()
 
     def test_branded_update_pins_both_workers_and_checks_rows_and_keys_after_publish(self):
         self.settings['server']['accountUrl'] = 'https://account.example.com'
