@@ -147,11 +147,41 @@ def record_recovery_point(settings, snapshot):
           'bookmark': recovery['bookmark'], 'createdAt': snapshot['createdAt'], 'minimumWindowDays': 7}))
 
 
+BROWSER_SESSION_MIGRATION = '0054_naccount_browser_session.sql'
+
+
+def release_migrations(release):
+    folder = release / 'source/server/migrations/sqlite'
+    names = sorted(path.name for path in folder.glob('*.sql') if path.is_file())
+    require(names and all(name.startswith(f'{n:04d}_') for n, name in enumerate(names, 1)),
+            'Release migration sequence is missing or ambiguous')
+    require(BROWSER_SESSION_MIGRATION in names, 'Release is missing the browser session migration')
+    return names
+
+
+def check_migrations(settings, expected, *, complete=False):
+    # Compare Wrangler's ordered history with the SQL files in this build, not the developer checkout.
+    rows = query(settings, 'SELECT name FROM d1_migrations ORDER BY id LIMIT ?', [len(expected) + 1])
+    applied = [row['name'] for row in rows]
+    require(applied and applied == expected[:len(applied)], 'Database migration history diverges from release')
+    if complete:
+        require(applied == expected, 'Release migrations are incomplete')
+    if BROWSER_SESSION_MIGRATION in applied:
+        query(settings, 'SELECT id,userId,securityVersion,browser,platform,createdAt,expiresAt,revokedAt '
+                        'FROM naccount_browser_session LIMIT 0')
+        indexes = query(settings, "SELECT name FROM sqlite_master WHERE type='index' AND "
+                                   "tbl_name='naccount_browser_session' AND name IN (?,?)",
+                        ['idx_browser_session_owner', 'idx_browser_session_expiry'])
+        require(len(indexes) == 2, 'Browser session migration is missing required indexes')
+    return applied
+
+
 TRANSIENT_TABLES = {
     'naccount_security_limit',
     'naccount_otp_use',
     'naccount_security_request',
     'naccount_link_request',
+    'naccount_browser_session',
 }
 
 
@@ -238,6 +268,13 @@ def prove_rows(settings, witness, *, exact=False):
         if exact:
             require(Counter(entry['rows']) == Counter(hashes), 'Source changed during preview; cannot attest unchanged')
     require(not query(settings, 'PRAGMA foreign_key_check'), 'Migration broke foreign keys')
+
+
+def clear_preview_browser_sessions(settings):
+    # Only called on the copied database, never against the source configuration.
+    if query(settings, "SELECT name FROM sqlite_master WHERE type='table' AND name='naccount_browser_session'"):
+        query(settings, 'DELETE FROM naccount_browser_session')
+        require(not query(settings, 'SELECT 1 FROM naccount_browser_session LIMIT 1'), 'Preview retained source browser sessions')
 
 
 def isolate_apps(settings):

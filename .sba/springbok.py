@@ -22,7 +22,8 @@ from stack import ROOT, Stack, StackError, atomic_json, clean, git, read_json, s
 ERROR_CODES = {stage: f'NACCOUNT_{stage.upper().replace("-", "_")}_FAILED' for stage in (
     'request', 'configuration', 'credentials', 'upstream', 'server-build', 'keys',
     'server-publish', 'admin-config', 'admin-build', 'admin-publish', 'readiness',
-    'snapshot', 'copy', 'preservation', 'isolation', 'cleanup', 'admin-bootstrap')}
+    'snapshot', 'copy', 'migration-preflight', 'migration-verification', 'preservation', 'isolation',
+    'cleanup', 'admin-bootstrap')}
 
 
 def validated_request(value: dict, root: Path) -> dict:
@@ -191,6 +192,7 @@ def execute(value: dict, root: Path = ROOT, *, on_stage=lambda _stage, _writes: 
     Stack(root).initialize()
     on_stage('server-build', False)
     server = deploy.build(root, settings, 'server')
+    expected_migrations = lifecycle.release_migrations(server)
     generated = admin_bootstrap.material(server, bootstrap_password) if bootstrap else None
     bootstrap_password = None
     if request['action'] in ('deploy', 'preview'):
@@ -206,18 +208,25 @@ def execute(value: dict, root: Path = ROOT, *, on_stage=lambda _stage, _writes: 
         configure_admin(settings, read_only=True)
         key_witness = repair.key_witness(settings)
     if request['action'] in ('update', 'preview'):
-        on_stage('snapshot', False)
         source = request['context']['source']['configuration'] if preview else settings
         write_json(staging / 'snapshot-source.json', source)
         source = deploy.config(staging / 'snapshot-source.json', 'server')
+        on_stage('migration-preflight', False)
+        original_migrations = lifecycle.check_migrations(source, expected_migrations)
+        on_stage('snapshot', False)
         snapshot = lifecycle.export_snapshot(source, staging)
         if not preview:
             lifecycle.record_recovery_point(settings, snapshot)
+            on_stage('migration-preflight', False)
+            lifecycle.require(lifecycle.check_migrations(settings, expected_migrations) == original_migrations,
+                              'Database migration history changed during backup')
         else:
             lifecycle.require(not lifecycle.query(settings, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'"), 'Preview database must be empty')
             on_stage('copy', True)
             deploy.wrangler(server / 'source', 'server', ['d1', 'execute', 'DB', '--remote', '--file', str(snapshot['path'])], settings, cloud=True)
             lifecycle.prove_rows(settings, snapshot['witness'])
+            lifecycle.require(lifecycle.check_migrations(settings, expected_migrations) == original_migrations,
+                              'Preview migration history differs from source')
     if request['action'] in ('deploy', 'preview'):
         on_stage('keys', True)
         if preview:
@@ -228,14 +237,17 @@ def execute(value: dict, root: Path = ROOT, *, on_stage=lambda _stage, _writes: 
     # 迁移、备份和幂等均属于应用；平台只知道 update/deploy 动作。
     on_stage('server-publish', True)
     deploy.wrangler(server / 'source', 'server', ['d1', 'migrations', 'apply', 'DB', '--remote'], settings, cloud=True)
-    checks = []
+    on_stage('migration-verification', True)
+    lifecycle.check_migrations(settings, expected_migrations, complete=True)
+    checks = [{'id': 'migration-verified', 'passed': True}]
     if snapshot:
         on_stage('preservation', True)
         lifecycle.prove_rows(settings, snapshot['witness'])
-        checks.extend({'id': name, 'passed': True} for name in (('snapshot-copied', 'migration-verified') if preview else ('backup-created', 'data-preserved')))
+        checks.extend({'id': name, 'passed': True} for name in (('snapshot-copied',) if preview else ('backup-created', 'data-preserved')))
     if preview:
         on_stage('isolation', True)
         lifecycle.isolate_apps(settings)
+        lifecycle.clear_preview_browser_sessions(settings)
     import portal
     if key_witness is not None:
         post_witness = portal.expected_rows_after_cutover(settings, snapshot['witness'], database_query)

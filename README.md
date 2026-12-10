@@ -61,7 +61,7 @@ rtk proxy python -m unittest discover -s tests -v
 
 测试中的提交、rebase 和冲突解决仅操作 `linshi` 下的专用 fixture，不提交或重置真实仓库。临时产物默认保留在 `C:/Users/Public/nas_home/AI/GameEditor/linshi`，可用 `NACCOUNT_TEMP` 指定其他合适的本地临时目录。请不要从 UNC 工作目录运行，使用等效本地路径或已经存在的持久映射盘。
 
-[验收范围](docs/IMPLEMENTATION_PLAN.md) · [本轮验证记录](docs/VALIDATION.md)
+[验收范围](docs/IMPLEMENTATION_PLAN.md) · [本轮验证记录](docs/VALIDATION.md) · [开源账号系统对标](docs/ACCOUNT_SYSTEM_BENCHMARK.md)
 
 ## 授权与许可边界
 
