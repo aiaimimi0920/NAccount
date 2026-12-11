@@ -151,7 +151,11 @@ BROWSER_SESSION_MIGRATION = '0054_naccount_browser_session.sql'
 
 
 def release_migrations(release):
-    folder = release / 'source/server/migrations/sqlite'
+    return source_migrations(release / 'source')
+
+
+def source_migrations(source):
+    folder = source / 'server/migrations/sqlite'
     names = sorted(path.name for path in folder.glob('*.sql') if path.is_file())
     require(names and all(name.startswith(f'{n:04d}_') for n, name in enumerate(names, 1)),
             'Release migration sequence is missing or ambiguous')

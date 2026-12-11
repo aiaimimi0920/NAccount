@@ -43,6 +43,7 @@ def validate_context(request):
         ('security-migration', 'NACCOUNT_SERVER_PUBLISH_COMMAND_CF_7500'),
         ('readiness-only', 'NACCOUNT_READINESS_FAILED'),
         ('public-domain-cutover', 'NACCOUNT_CONFIGURATION_FAILED'),
+        ('preservation-readonly', 'NACCOUNT_PRESERVATION_FAILED'),
     }
     require((context['repairId'], context['errorCode']) in allowed)
     if context['repairId'] == 'public-domain-cutover':
@@ -61,6 +62,9 @@ def validate_context(request):
     require(type(context['parentRunId']) is int and 0 < context['parentRunId'] <= 9007199254740991)
     for name in ('requestDigest', 'resultDigest'):
         require(isinstance(context[name], str) and re.fullmatch(r'[a-f0-9]{64}', context[name]))
+    if context['repairId'] == 'preservation-readonly':
+        from preservation_repair import validate_parent
+        validate_parent(request)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -142,6 +146,29 @@ def bound_domain(settings, rows, role):
     return selected
 
 
+def verify_worker_configuration(settings, role, worker, expected):
+    config = worker['settings']
+    require(config.get('compatibility_date') == expected['compatibility_date'])
+    require(set(config.get('compatibility_flags', [])) == set(expected.get('compatibility_flags', [])))
+    bindings = {row['name']: row for row in config['bindings']}
+    for name, value in expected.get('vars', {}).items():
+        binding = bindings.get(name, {})
+        if isinstance(value, str):
+            require(binding.get('type') == 'plain_text' and binding.get('text') == value)
+        else:
+            require(binding.get('type') == 'json' and binding.get('json') == value)
+    require(bool(worker['version']['resources'].get('script_runtime', {}).get('assets', {}).get('base_path')))
+    asset_binding = expected.get('assets', {}).get('binding')
+    if asset_binding:
+        require(bindings.get(asset_binding, {}).get('type') == 'assets')
+    if role == 'server':
+        db, kv = bindings.get('DB', {}), bindings.get('KV', {})
+        require(db.get('type') == 'd1' and (db.get('id') or db.get('database_id')) == settings['database']['id'])
+        require(kv.get('type') == 'kv_namespace' and kv.get('namespace_id') == settings['kvId'])
+    else:
+        require(bindings.get('SERVER_CLIENT_SECRET', {}).get('type') == 'secret_text')
+
+
 def preflight(settings):
     rows = domains(settings); auth = worker(settings, 'server'); admin = worker(settings, 'admin')
     require(not role_domains(settings, rows, 'admin'))
@@ -183,6 +210,9 @@ def execute(request, settings, root, on_stage, configure_admin, readiness):
     if request['context']['repairId'] == 'public-domain-cutover':
         from public_domain_repair import execute as cutover
         return cutover(request, settings, root, on_stage, configure_admin, readiness)
+    if request['context']['repairId'] == 'preservation-readonly':
+        from preservation_repair import execute as verify_preservation
+        return verify_preservation(request, settings, root, on_stage, configure_admin, readiness)
     on_stage('admin-config', False)
     before = preflight(settings)
     settings, secret = configure_admin(settings, read_only=True)

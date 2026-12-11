@@ -1,5 +1,19 @@
 # Cloudflare 部署与更新
 
+## 3.6.1：核验一次保全未确认的 3.6.0 升级
+
+- `repair/preservation-readonly` 只接受 `NACCOUNT_PRESERVATION_FAILED` 的原 `update`
+  `dc-ffddb1705dcb45659f81258cba59d911`（run `48667525767`，固定 3.6.0 SHA）。
+  只能从 SpringBok 原实例执行，由平台认证父回执并继承原配置、连接和资源。
+- 比较该次核验首尾的 D1 schema/行摘要、三个 KV 密钥摘要、双 Worker 活动版本与域名绑定；
+  核对完整迁移账本、`0054` 会话 schema、客户端回调、公开 OIDC/JWKS 与管理入口保护。
+  值或配置漂移即失败，不重试。D1 查询只读；不发布 Worker、不跑迁移、不还原或建立生产库，
+  不初始化或轮换密钥。仅摘要留在内存，回执不含行内容、密钥或其摘要。
+- `read-only-verification` 与 `data-preserved` 只覆盖本次前后两次观测，不证明
+  3.6.0 升级前后的历史数据保全。回执另列 `historical-preservation-unconfirmed`；
+  原任务仍保留 `unknown`，不改写或重跑。3.6.1 是修复程序版本，不代表重新发布了 Worker。
+  修复成功由 SpringBok 按既有回执合同释放执行通道；失败时保留新旧任务与占用，停止并核对。
+
 ## 3.6.0 候选：浏览器会话与迁移门禁
 
 - 仅通过 SpringBok `update` 更新原实例，不变更域名、Worker 名、D1、KV、发信配置或密钥。候选
