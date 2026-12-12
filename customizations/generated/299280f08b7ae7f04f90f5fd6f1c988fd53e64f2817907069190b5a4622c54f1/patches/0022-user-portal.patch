@@ -1,0 +1,114 @@
+From be1259d5654f44f9e1d19a7b2773080e669731fa Mon Sep 17 00:00:00 2001
+From: aiaimimi0920 <153103332+aiaimimi0920@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 08:23:12 +0800
+Subject: [PATCH] fix(account): reserve concurrent invitation attempts before
+ verification
+
+NAccount-Patch-Topic: user-portal
+---
+ .../normal/registration-invite.test.ts        | 30 ++++++++++++++++++-
+ server/src/services/registrationInvite.ts     | 30 ++++++++++++-------
+ 2 files changed, 49 insertions(+), 11 deletions(-)
+
+diff --git a/server/src/__tests__/normal/registration-invite.test.ts b/server/src/__tests__/normal/registration-invite.test.ts
+index 181be6ceea5e0a176ce83d37cd45f599b0933696..7aa0e1eda0686b3646a9aefea914e55333ae593d 100644
+--- a/server/src/__tests__/normal/registration-invite.test.ts
++++ b/server/src/__tests__/normal/registration-invite.test.ts
+@@ -1,4 +1,4 @@
+-import { afterEach, beforeEach, expect, test } from 'vitest'
++import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+ import type { Database } from 'better-sqlite3'
+ import app from 'index'
+ import { adapterConfig, routeConfig } from 'configs'
+@@ -13,6 +13,7 @@ const email = 'invited@example.com'
+ 
+ beforeEach(async () => { db = await migrate() })
+ afterEach(async () => {
++  vi.restoreAllMocks()
+   await db.close()
+   await mockedKV.empty()
+ })
+@@ -85,6 +86,33 @@ test('wrong guesses share a temporary source limit even when switching email', a
+   expect((await register({ invitationCode })).status).toBe(200)
+ })
+ 
++test('a verification in flight occupies the last slot and success refunds only that slot', async () => {
++  expect((await register({ invitationCode: '000000' })).status).toBe(403)
++  await db.prepare("UPDATE naccount_security_limit SET count=9 WHERE bucket LIKE 'registration:%'").run()
++  const verify = cryptoUtil.verifyPassword
++  let concurrentStatus = 0
++  const spy = vi.spyOn(cryptoUtil, 'verifyPassword').mockImplementationOnce(async (code, hash) => {
++    concurrentStatus = (await register({ invitationCode: '000000' })).status
++    return verify(code, hash)
++  })
++  expect((await register({ invitationCode })).status).toBe(200)
++  expect(concurrentStatus).toBe(429)
++  expect(spy).toHaveBeenCalledTimes(1)
++  expect(await db.prepare("SELECT count FROM naccount_security_limit WHERE bucket LIKE 'registration:%'").get())
++    .toEqual({ count: 9 })
++})
++
++test('a late successful verification cannot refund a different window', async () => {
++  const verify = cryptoUtil.verifyPassword
++  vi.spyOn(cryptoUtil, 'verifyPassword').mockImplementationOnce(async (code, hash) => {
++    await db.prepare("UPDATE naccount_security_limit SET expiresAt=expiresAt+600000 WHERE bucket LIKE 'registration:%'").run()
++    return verify(code, hash)
++  })
++  expect((await register({ invitationCode })).status).toBe(200)
++  expect(await db.prepare("SELECT count FROM naccount_security_limit WHERE bucket LIKE 'registration:%'").get())
++    .toEqual({ count: 1 })
++})
++
+ const token = 'pending-invitation-token'
+ const invite = async (address: string | null, expiry: string) => {
+   await db.prepare(`INSERT INTO "user" ("authId", locale, email, "isActive", "invitationToken", "invitationExpiresAt")
+diff --git a/server/src/services/registrationInvite.ts b/server/src/services/registrationInvite.ts
+index 6b79c231b509eb198974a99ab0bc5f0e408400b0..422a52707677898ab0fe75e09b4105f4d7a6be82 100644
+--- a/server/src/services/registrationInvite.ts
++++ b/server/src/services/registrationInvite.ts
+@@ -4,7 +4,6 @@ import { messageConfig, typeConfig } from 'configs'
+ import type { userModel } from 'models'
+ import { cryptoUtil, requestUtil } from 'utils'
+ import { digest } from './accountActor'
+-import { enforceLimits } from './accountSecurity'
+ 
+ // Server only. No redemption counter or expiry. An explicit override replaces, never supplements, this verifier.
+ const defaultVerifier = '$pbkdf2-sha256$100000$wk3u4QtGqPpqzDADJDpDWQ$2E815TbxMbzAcnTfjy28jkmCUidRKSudsP1ly7YBzMM'
+@@ -16,17 +15,28 @@ export async function requireRegistrationInvite (c: Context<typeConfig.Context>,
+   if (typeof code !== 'string' || !/^[0-9]{6}$/.test(code) ||
+     typeof verifier !== 'string' || !verifierFormat.test(verifier)) throw invalid()
+ 
+-  // Share the failure window across registration surfaces, not across successful redemptions.
++  // Reserve before doing expensive verification. Only failures consume a slot permanently in this window.
+   const source = requestUtil.getRequestIP(c) || 'unknown'
+   const bucket = 'registration:' + await digest(source)
+-  const maximum = 10
+-  const attempts = await c.env.DB.prepare('SELECT count FROM naccount_security_limit WHERE bucket=? AND expiresAt>?')
+-    .bind(bucket, Date.now()).first<{ count: number }>()
+-  if (attempts && attempts.count >= maximum) throw new HTTPException(429, { message: 'SECURITY_RATE_LIMITED' })
+-  if (!await cryptoUtil.verifyPassword(code, verifier)) {
+-    await enforceLimits(c, [{ bucket, maximum, duration: 10 * 60 * 1000 }])
+-    throw invalid()
+-  }
++  const now = Date.now()
++  const db = c.env.DB
++  const reservation = await db.prepare(`
++    INSERT INTO naccount_security_limit(bucket,count,expiresAt) VALUES(?,1,?)
++    ON CONFLICT(bucket) DO UPDATE SET
++      count = CASE WHEN expiresAt <= ? THEN 1 ELSE count + 1 END,
++      expiresAt = CASE WHEN expiresAt <= ? THEN excluded.expiresAt ELSE expiresAt END
++    WHERE expiresAt <= ? OR count < 10
++    RETURNING expiresAt`).bind(bucket, now + 10 * 60 * 1000, now, now, now).first<{ expiresAt: number }>()
++  if (!reservation) throw new HTTPException(429, { message: 'SECURITY_RATE_LIMITED' })
++  if (!await cryptoUtil.verifyPassword(code, verifier)) throw invalid()
++
++  // A slow success must not refund a failure in a newer window.
++  await db.batch([
++    db.prepare('UPDATE naccount_security_limit SET count=count-1 WHERE bucket=? AND expiresAt=? AND count>0')
++      .bind(bucket, reservation.expiresAt),
++    db.prepare('DELETE FROM naccount_security_limit WHERE bucket=? AND expiresAt=? AND count=0')
++      .bind(bucket, reservation.expiresAt),
++  ])
+ }
+ 
+ export function existingAccount (
