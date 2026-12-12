@@ -42,25 +42,7 @@ def published(settings, releases, before, *, changed=True):
         repair.require((repair.digest(worker) != before['workers'][role]) == changed)
         folder = 'server' if role == 'server' else 'admin-panel'
         expected = read_json(release / 'source' / folder / 'wrangler.json')
-        config = worker['settings']
-        repair.require(config.get('compatibility_date') == expected['compatibility_date'])
-        repair.require(set(config.get('compatibility_flags', [])) == set(expected.get('compatibility_flags', [])))
-        bindings = {row['name']: row for row in config['bindings']}
-        for name, value in expected.get('vars', {}).items():
-            binding = bindings.get(name, {})
-            if isinstance(value, str):
-                repair.require(binding.get('type') == 'plain_text' and binding.get('text') == value)
-            else:
-                repair.require(binding.get('type') == 'json' and binding.get('json') == value)
-        repair.require(bool(worker['version']['resources'].get('script_runtime', {}).get('assets', {}).get('base_path')))
-        asset_binding = expected.get('assets', {}).get('binding')
-        if asset_binding:
-            repair.require(bindings.get(asset_binding, {}).get('type') == 'assets')
-        if role == 'server':
-            repair.require(bindings.get('DB', {}).get('type') == 'd1' and (bindings['DB'].get('id') or bindings['DB'].get('database_id')) == settings['database']['id'])
-            repair.require(bindings.get('KV', {}).get('namespace_id') == settings['kvId'])
-        else:
-            repair.require(bindings.get('SERVER_CLIENT_SECRET', {}).get('type') == 'secret_text')
+        repair.verify_worker_configuration(settings, role, worker, expected)
 
 
 def execute(request, settings, root, on_stage, configure_admin, readiness):

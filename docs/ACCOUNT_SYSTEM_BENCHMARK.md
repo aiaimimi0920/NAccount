@@ -1,21 +1,58 @@
 # NAccount 账号系统对标与优化
 
-2026-12-11。对比范围是普通用户的账号安全与会话管理，不评估迁移到其他身份提供方。本轮以
+2026-12-12。对比范围是普通用户的登录、账号安全与会话管理，不评估迁移到其他身份提供方。本轮以
 `melody-auth/naccount/main` 的实际定制源码为准；本地改动不等于已更新导出包或生产。
 
 ## 参考实现
 
 | 开源项目 | 值得借鉴的能力 | NAccount 的取舍 |
 | --- | --- | --- |
+| [Keycloak 登录](https://github.com/keycloak/keycloak/blob/main/themes/src/main/resources/theme/base/login/login.ftl)、[OTP](https://github.com/keycloak/keycloak/blob/main/themes/src/main/resources/theme/base/login/login-otp.ftl) 与[表单字段](https://github.com/keycloak/keycloak/blob/main/themes/src/main/resources/theme/base/login/field.ftl) | 用户名和一次性验证码使用标准自动填充语义；错误文本与输入关联。 | 保留邮箱作为登录标识、六位数字规则和显式确认，改用单个原生输入框。 |
+| [Ory Kratos 自助设置](https://www.ory.com/docs/kratos/self-service/flows/user-settings)与[失效处理](https://github.com/ory/kratos/blob/master/selfservice/flow/settings/handler.go) | 区分需重新认证的登录状态与已失效的设置流程，过期后初始化新流程。 | 失效后清掉本次证明材料；由用户在原弹窗重新验证，不自动重放写操作。 |
 | [Keycloak Account Console](https://github.com/keycloak/keycloak/blob/main/docs/documentation/server_admin/topics/account.adoc) | 分别展示设备活动与应用授权；退出应用能否联动取决于客户端支持。 | 区分浏览器会话、应用续期和授权撤回。它们不是同一个动作。 |
 | [authentik User Interface](https://docs.goauthentik.io/users-sources/user/user-interface/#sessions) | 用户能结束当前或远端会话，撤销当前会话时自动登出。 | 支持精确退出单个会话；仅当服务端确认退出当前会话后，浏览器会话管理弹窗才清除门户本地凭据。 |
-| [Ory Kratos 会话管理](https://www.ory.com/docs/kratos/session-management/list-revoke-get-sessions)与[敏感操作复核](https://www.ory.com/docs/kratos/session-management/session-lifespan#privileged-sessions) | 支持本人会话分页、撤销其他会话；敏感设置可另要求近期认证。 | 已支持分页和保留当前会话的批量退出。沿用现有密码、邮箱、TOTP 等自助操作复核；近期认证覆盖另行核对。 |
+| [Ory Kratos 会话管理](https://www.ory.com/docs/kratos/session-management/list-revoke-get-sessions)与[敏感操作复核](https://www.ory.com/docs/kratos/session-management/session-lifespan#privileged-sessions) | 支持本人会话分页、撤销其他会话；敏感设置可另要求近期认证。 | 已支持分页和保留当前会话的批量退出。候选为高影响托管策略增加短时、一次性的本人操作证明。 |
 | [Ory Kratos 恢复码](https://www.ory.com/docs/kratos/mfa/lookup-secrets) | 让用户自助管理 MFA 备用凭据；在高权限会话中确认已收到新的一组恢复码。 | 先补上可发现的管理入口，复用 Melody Auth 的交互式身份复核与单枚恢复码替换，不改变生效时机或存储格式。 |
 
 NAccount 已有 PKCE、SSO、应用授权撤回、条件开放的 Passkey 和自助 MFA。优先修复现有功能的
 行为与文案不一致，而不是再引入一套 IdP、重写登录系统或扩大生产配置。
 
-## 新增：可辨认、可撤销的浏览器会话
+## 2026-12-12：登录和安全验证（3.7.0）
+
+对照定制提交 `dc5e4d1`，本轮优先解决会让普通用户无法继续的几条路径：
+
+- **密码可用性**：本地复现仅以句点作为符号的新密码可通过服务端 `isStrongPassword`，却被登录表单拒绝。
+  统一托管表单与服务端的符号集合；回归直接比较服务端校验器。账户改密提前提示规则，弱密码、
+  两次输入不同或与当前密码相同时不发起验证，避免无谓消耗发送冷却。服务端策略、哈希和限流不变。
+- **登录与验证码**：仅开放邮箱无密码登录时，Enter 与“继续”走同一流程；双模式默认提交密码，
+  不以隐式提交启用被隐藏的登录方式。邮箱、密码、电话和普通字段提供必填及错误关联。
+  邮箱验证、换邮箱、找回密码、无密码验证、邮件/短信 MFA、验证器设置与登录共用
+  `autocomplete="one-time-code"` 输入框。粘贴含空格或连字符的数字可保留前导零，不拼接旧码尾部，不自动提交。
+- **自助设置**：安全设置读取失败可原地重试，关闭弹窗取消未完成的读取。展示服务端给出的验证截止时间；
+  不用本机时钟判定请求是否仍有效。仅当 `complete` 返回 `409 SECURITY_REQUEST_EXPIRED` 时，
+  清除旧验证码、证明、验证器设置信息及恢复码确认，提供“重新验证”。按钮只重新读取能力；再次提交须用户主动操作。
+  验证码错误留在当前步骤，登录失效则提示重新登录。网络异常或无法确证成功的回执不视为已完成。
+- **联系手机号**：原代码根据回调的 `Function.length` 推断参数个数，实际回调第二个参数有默认值，
+  导致 `signInRequired: false` 被丢弃。现在按服务端确认的操作类型、手机号及登录要求更新界面，
+  换绑联系人手机后保留登录，不改变短信 MFA 号码。其他安全修改仍要求重新登录。
+
+以上改动仅在 `melody-auth/naccount/main` 工作区，属于 `user-portal`，没有变更发布包、数据库、OAuth 配置或生产账号。
+
+### 本地验证与上线前检查
+
+- 隔离目录 `linshi/naccount-verify-ui-1797023770957/`，使用当前依赖、本地临时 JWT 与 SAML 夹具。
+  `npm run type:check`、客户端与 Worker 构建、`npm run test:check:cf`（165 个文件、3,264 项，
+  不含独立密钥轮换套件）通过。校验了 31 个业务及测试文件与隔离副本逐字节一致。
+  主仓库及部署合同测试 143 项通过；只在该测试进程设置 `GIT_CONFIG_COUNT=0`、`GIT_ALLOW_PROTOCOL=file`，
+  避免本地 Git 夹具继承空值缺失的外部凭据配置，不改变真实仓库配置。
+- Chrome 加载真实构建产物，接口由本地夹具响应。验证无密码回车只请求一次、仅以句点作符号的合规密码
+  可提交、不完整的验证码不发请求、带空格及前导零的验证码粘贴后须显式确认。模拟一次
+  `409 SECURITY_REQUEST_EXPIRED`，确认原地重试只读能力、填写新证明后按新回执更新联系手机号且仍登录。
+  320px 验证码页和重试弹窗无横向溢出，桌面弹窗 Escape 后焦点回到入口。
+- 上线前仍需在隔离账号验收真实邮件、短信、移动端系统自动填充和读屏播报。旧自动化若逐个定位
+  `Code input 1` 等控件，应改成按当前语言的字段名称或 `input[autocomplete="one-time-code"]` 定位托管验证码框。
+
+## 上一阶段：可辨认、可撤销的浏览器会话
 
 - 从「用户中心 → 管理会话」或用户菜单查看。显示基于服务端登记的登录时间及粗粒度浏览器与系统，
   标注「当前会话」。不存储原始 User-Agent、IP 或地理位置，不声称识别物理设备。
@@ -51,7 +88,7 @@ NAccount 已有 PKCE、SSO、应用授权撤回、条件开放的 Passkey 和自
   不回读旧码、不写入门户 Web Storage。返回按钮关闭弹窗并保留门户会话；独立认证页仍按原地址返回。
 - 320px 英文门户原有顶栏会溢出；窄屏将导航移到独立一行，保留所有链接和账户控件。
 
-## 本地验证
+## 上一阶段：本地验证
 
 - 前一版本会话改动：隔离副本 222 项服务端聚焦回归、66 项门户测试，回执位于
   `linshi/na340-candidate-yxmufip3/`。服务端用例走实际 Hono 路由与内存 SQLite，
@@ -70,7 +107,7 @@ NAccount 已有 PKCE、SSO、应用授权撤回、条件开放的 Passkey 和自
   本地 Wrangler 从 `0053` 升至 `0054`，读回 54 项有序迁移、会话表所需结构及外键完整性。
   这些检查不代替生产 Worker、真实 MFA 或跨设备验收。
 
-## 部署与回退
+## 上一阶段：浏览器会话部署与回退
 
 - 这是新增表和索引的 D1 迁移 `0054_naccount_browser_session.sql`，不回填或改写旧账号、密钥、
   应用授权和令牌。正式更新前备份原库，先迁移，再部署 Worker；在独立预演内验收同账号双浏览器
@@ -83,11 +120,65 @@ NAccount 已有 PKCE、SSO、应用授权撤回、条件开放的 Passkey 和自
   安全原因回退时，在放回旧 Worker 前须明确批准并执行原账号级凭据作废方案，或等受影响凭据全部自然到期；
   不删除新表、不自动恢复旧数据库快照。
 
-## 建议下一步
+## 2026-12-12：安全活动、近期认证和跨应用退出（3.7.0）
 
-1. **跨应用退出**：选一个实际持有独立业务会话的应用，验证服务端注销通知与接收端会话失效。
-   [OIDC Back-Channel Logout](https://openid.net/specs/openid-connect-backchannel-1_0.html)
-   可作为接入合同；未支持的应用明确保留到期或在线校验边界。
-2. **账号安全活动与近期认证**：向本人提供脱敏的登录和重要安全变更记录，明确保留期限；
-   对 Passkey、恢复方式及身份绑定等高影响操作逐项核对近期认证约束，并覆盖非密码账号。
-   恢复码若改成生成后确认再生效，应单独设计失败恢复和旧码兼容，不作为入口改动顺带变更。
+适用范围是配置了 NAccount 个人中心的 Cloudflare D1 实例。新增
+`0055_naccount_account_security.sql`，须先迁移再使用新 Worker。不改历史 SQL 或其他应用；
+具体实例的发布状态以 SpringBok 认证回执为准。
+
+### 安全活动
+
+- 从个人中心“安全活动”进入，可切到会话列表检查陌生登录。仅本人、指定门户 client、有效
+  `profile` 身份可读；拒绝代登录。按本地时间展示，支持中英文、翻页、重试和关闭时取消请求。
+- `GET /account/api/security/activity` 只返回 `events: [{kind,createdAt}]` 和 `nextCursor`；
+  时间为 Unix 秒，20 条一页。按时间及随机事件 ID 做键集分页，不公开账号 ID 或全局递增序号。
+  历史按用户而非登录版本隔离，修改密码并重新登录后仍可查看相应事件。
+- D1 触发器与成功写入同事务：新建/撤销浏览器会话、旧会话整体失效、伴随安全版本变化的改密和
+  登录邮箱变更、联系手机、验证器、第三方绑定、Passkey 添加/软删除、恢复码变更。
+  透明密码重哈希、SSO 复用、失败验证不算新登录或改密。不是所有登录尝试的审计日志，
+  不覆盖无追踪会话的应用。未启用精准位置或 IP 日志；不记录账号邮箱、手机号、原始 UA、凭据或验证码。
+- 不回填历史。查询严格限最近 30 天；每次写入清理最多 50 条过期事件，软删除账号时清除其活动。
+  无流量期间不承诺准点物理删除。活动表保留在数据保全核对范围内，不与瞬时凭据一同排除。
+
+### 近期认证
+
+- `manage_passkey`、`manage_recovery_code`、`reset_mfa`、`change_email`、`change_password`
+  不从 SSO 直接进入；静默请求返回 `interaction_required`。正常登录的记住设备不替代本次 MFA。
+  经交互式密码或已启用的无密码链路才登记短时请求，仍须完成相应的密码验证、MFA、授权同意等检查。
+  管理流程不再顺带触发首次 Passkey/恢复码登记。首次登记接口也拒绝管理策略和已完成的 SSO 会话。
+- 写操作在服务端以授权码摘要、用户、安全版本、client、策略、已有浏览器会话及因子配置绑定；
+  5 分钟内、且不超过实际授权码有效期。校验后 D1 只允许消费一次。变更失败、状态漂移或
+  已消费时重新进入流程，不自动重放。生成新恢复码后旧码仍按原合同立即失效。纯无密码模式与
+  原生第三方主账号不因此开放原来不支持的管理入口。
+- Google/GitHub 绑定和解绑保留已验证邮箱、可用当前密码与原有锁定要求；按账号与应用策略
+  校验验证器、当前邮箱和 SMS MFA。若需邮件/短信，首个 POST 返回 `202` 和限时 challenge，
+  这不是成功。第二个 POST 携带原 provider、challenge 与所需验证码，不重传密码。5 分钟、
+  最多 5 次尝试，绑定动作、provider、用户、会话、版本及因子。回调在交换前后重新核对原所有者；
+  落库时再检查版本与会话。原有主身份不能解绑，不按同邮箱合并账号。
+
+### 跨应用退出
+
+- 采用 [OIDC Back-Channel Logout 1.0](https://openid.net/specs/openid-connect-backchannel-1_0.html)
+  的会话级通知。仅显式登记且完成带 `sid` 的 OpenID 授权码兑换的应用参与。单个、其他浏览器、
+  已认证的个人中心当前退出及账号安全版本变化按对应范围入队。普通前端 GET 登出、只撤续期、
+  到期清理不是服务器端跨应用撤销。
+- 本地撤销和标记待发送在同一事务内。签名通知失败不撤销本地决定；失败状态写入有界重试，
+  由后续成功的写请求带动，无后台常驻定时器。详细接收与测试合同见
+  [应用接入](PUBLIC_INTEGRATION.md#5-可选的服务端退出通知)。未接入、离线验签、
+  缺少 sid 的旧登录，或通知未送达的应用仍依赖自身过期和在线校验。
+
+### 候选验证与发布前提
+
+- `linshi/naccount-verify-ui-1797023770957/`：Wrangler 本地 D1 从 54 条有序迁移及合成用户升级至 55 条，
+  核对原用户、空历史、外键与活动/退出触发器。Chrome 加载构建产物及合成接口，检查 320px
+  中英文活动、分页、会话跳转、焦点恢复、解绑时等待多因素和第二步不再提交密码。
+- Hono 测试使用隔离 cookie、真实本地 JWT 签名和 JWKS，接收端为进程内独立业务会话模拟器，
+  并非现网应用。部署合同用本地夹具核对迁移、预演隔离和登记限制。没有向外部账号发送验证码或注销通知。
+- 第二轮收口：71 个子仓源码、迁移与测试文件与隔离副本逐字节一致。TypeScript、客户端与 Worker
+  构建通过；`test:check:cf` 166 个文件、3,277 项通过；另用临时第二套 RSA 测试材料执行
+  `test:check:cf-key-rotate` 3 项通过。主仓库与部署合同 145 项通过。日志分别为
+  `milestone-types.log`、`milestone-build.log`、`milestone-cf.log`、`milestone-rotate.log`、
+  `contracts-next.log` 和 `qa-d1.log`，均为可丢弃本地回执。
+- 正式接入需获准提交定制、导出、核验，再以新发布版本备份、预演、验证 D1 结构和原数据，
+  最后验收真实双浏览器、邮件/短信、硬件 Passkey 和至少一个独立业务会话接收端。
+  回退旧 Worker 会失去新复核门禁与通知消费能力；不得把旧版回退或重新执行历史 repair 当作无损恢复。
