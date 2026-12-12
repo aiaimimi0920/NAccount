@@ -85,6 +85,7 @@ def config(path: Path, component: str) -> dict:
     from portal import CLIENT_ID
     if result.get('vars', {}).get('NACCOUNT_PORTAL_CLIENT_ID', CLIENT_ID) != CLIENT_ID:
         raise StackError('Portal client identity is managed by NAccount migrations')
+    validate_logout_clients(result.get('vars', {}).get('NACCOUNT_BACKCHANNEL_LOGOUT', []))
     if "secret" in result.get("admin", {}) or "secrets" in result:
         raise StackError("Do not store secret values in deployment configuration")
     if result.get('vars', {}).get('EMAIL_PROVIDER_NAME') == 'cloudflare':
@@ -92,6 +93,19 @@ def config(path: Path, component: str) -> dict:
         if not isinstance(sender, str) or not re.fullmatch(r'[a-zA-Z0-9._+-]+@[a-z0-9.-]+\.[a-z]{2,}', sender):
             raise StackError('Cloudflare Email requires an explicit sender address')
     return result
+
+
+def validate_logout_clients(entries):
+    if not isinstance(entries, list) or len(entries) > 64:
+        raise StackError('Expected at most 64 back-channel clients')
+    clients = set()
+    for row in entries:
+        if (not isinstance(row, dict) or set(row) != {'clientId', 'uri'}
+                or not isinstance(row['clientId'], str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,128}', row['clientId'])
+                or row['clientId'] in clients or not isinstance(row['uri'], str) or len(row['uri']) > 512
+                or not re.fullmatch(r'https://(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z]{2,63}/[A-Za-z0-9_/-]+', row['uri'])):
+            raise StackError('Expected distinct back-channel clients with explicit trusted HTTPS paths')
+        clients.add(row['clientId'])
 
 
 def components(component: str) -> list[str]:

@@ -1,0 +1,139 @@
+{
+  "schemaVersion": 1,
+  "configSha256": "959bc21a16616620fef0033c96ea162dbe5c7a44059294b3d589a285159d3317",
+  "base": "290efee29e4ff7329804530c61880c9c5d36e7fb",
+  "head": "2a03f00c62d0b78061870ab29be1b3eda7348e40",
+  "tree": "2415e2eb7c1a47468db21e2f8981d70a8d4f9a8a",
+  "patches": [
+    {
+      "commit": "67c0882f81bb25cd2cfb8ff18dca25a83506b36f",
+      "topic": "cloudflare-email",
+      "file": "patches/0001-cloudflare-email.patch"
+    },
+    {
+      "commit": "7abb0ca388449b3990c39872ae655f0197280b23",
+      "topic": "admin-loading",
+      "file": "patches/0002-admin-loading.patch"
+    },
+    {
+      "commit": "2774512cf4eb50bd0a51120e5d896dab425cd2ee",
+      "topic": "user-portal",
+      "file": "patches/0003-user-portal.patch"
+    },
+    {
+      "commit": "eaa8557390f6ba6d54e5a7cda27b27c1593e17a7",
+      "topic": "user-portal",
+      "file": "patches/0004-user-portal.patch"
+    },
+    {
+      "commit": "858eccd4add4bc3873f4835cf9d21d54b543094c",
+      "topic": "user-portal",
+      "file": "patches/0005-user-portal.patch"
+    },
+    {
+      "commit": "e070108ab9ab93e6bd45dca4059c47a2f192fb7b",
+      "topic": "user-portal",
+      "file": "patches/0006-user-portal.patch"
+    },
+    {
+      "commit": "3785a7ba18cb7fbb3ac12d33abac20dc94c04cbe",
+      "topic": "user-portal",
+      "file": "patches/0007-user-portal.patch"
+    },
+    {
+      "commit": "4639ae1bb9b2b91cdd0b1319c44aa19bf79a22c4",
+      "topic": "user-portal",
+      "file": "patches/0008-user-portal.patch"
+    },
+    {
+      "commit": "0ea7490805cb7916dfe20dcc1e0dbd97dc74e410",
+      "topic": "user-portal",
+      "file": "patches/0009-user-portal.patch"
+    },
+    {
+      "commit": "ce98fe8ce513f9c65f19330567251cc8fc19504a",
+      "topic": "admin-loading",
+      "file": "patches/0010-admin-loading.patch"
+    },
+    {
+      "commit": "10bccd55191f8c647a0a8a29412e55582ab990b0",
+      "topic": "user-portal",
+      "file": "patches/0011-user-portal.patch"
+    },
+    {
+      "commit": "471ca79067c378bcab0b449fbde8f4f357f0e30f",
+      "topic": "admin-loading",
+      "file": "patches/0012-admin-loading.patch"
+    },
+    {
+      "commit": "8a561bb8c3879a2f0ff4f4b0e3ad76d34db14bf0",
+      "topic": "user-portal",
+      "file": "patches/0013-user-portal.patch"
+    },
+    {
+      "commit": "9ba7db929b95bc88ef077f98747d073ac53bd26e",
+      "topic": "admin-loading",
+      "file": "patches/0014-admin-loading.patch"
+    },
+    {
+      "commit": "13e7943505c59898ebb49495ea342fe9985902d1",
+      "topic": "user-portal",
+      "file": "patches/0015-user-portal.patch"
+    },
+    {
+      "commit": "dba98148201d79eb23fb0f9e51034d1a2a049d75",
+      "topic": "loom-enrollment",
+      "file": "patches/0016-loom-enrollment.patch"
+    },
+    {
+      "commit": "65030facd9ce3406adb1992f5584188225146ba6",
+      "topic": "hosted-vault",
+      "file": "patches/0017-hosted-vault.patch"
+    },
+    {
+      "commit": "30d233813fadcd59dcd895be8c519e1ae0c96f55",
+      "topic": "user-portal",
+      "file": "patches/0018-user-portal.patch"
+    },
+    {
+      "commit": "760fc04b9d85791ba8e28b4ba2da373780ab90d0",
+      "topic": "loom-enrollment",
+      "file": "patches/0019-loom-enrollment.patch"
+    },
+    {
+      "commit": "dc5e4d144788285f957d6bc2034f13569d9809c6",
+      "topic": "user-portal",
+      "file": "patches/0020-user-portal.patch"
+    },
+    {
+      "commit": "2a03f00c62d0b78061870ab29be1b3eda7348e40",
+      "topic": "user-portal",
+      "file": "patches/0021-user-portal.patch"
+    }
+  ],
+  "files": {
+    "patches/0001-cloudflare-email.patch": "2716772c98f5a679bcd49045574d4993de9c6c5e5e2cbcad2ed52d3426358f70",
+    "patches/0002-admin-loading.patch": "caa310dc41c6654cfe72c46aa7083ff525bcb4cb520e20204f27a67dd95eb402",
+    "patches/0003-user-portal.patch": "9ae30f13f45f23fb5894f4837af5bacbb86aff39fe1a38765a22a9cda1c37cb3",
+    "patches/0004-user-portal.patch": "b26ee0626e7913529023f0ce30e46b37d5a862214a34b53ad54a1d07b5189054",
+    "patches/0005-user-portal.patch": "5ea06cd340e1c8ada151678ec53d68648189b5dbf12e9c4bdeb43e0cf24a588e",
+    "patches/0006-user-portal.patch": "44b0a5bb9c4aaf4a5bd062560033bd8ddc9d53447edf0f3b7438c934be2a9281",
+    "patches/0007-user-portal.patch": "5776d46a79173d94577b2133ac8c351bcaa4195ab3a8acb77feb2a9aa4761e00",
+    "patches/0008-user-portal.patch": "93f8fdd85af232d9b60e902450b7b4f54bb29e64a5bd2c7448d3d80eef30e895",
+    "patches/0009-user-portal.patch": "09a630e47e8e38f87227f2a0ee601b1873c841f173ac94b5b5d34aaf9f6200cf",
+    "patches/0010-admin-loading.patch": "86161ea69acf88b3fd355478d7253e9752d1a57e2ac481cd5692cb9070fa6305",
+    "patches/0011-user-portal.patch": "817d184b890ed58b3f36a44444713c3c3b2e8689c5560960f447474874862f9e",
+    "patches/0012-admin-loading.patch": "b82ac8adb54a4a3a7c40bffe8f5fdfead7b0c6296fb6322cd4c63b178f6676c5",
+    "patches/0013-user-portal.patch": "d62e88bbc634849e2e1c3b9a5fda71f3666630da40f4bdc4f78ab614e1870731",
+    "patches/0014-admin-loading.patch": "bd4837d57349284f4fedd87e8b19ab18dbfb5ead2debe2fdb26a4170447e8189",
+    "patches/0015-user-portal.patch": "6821b20c4c20e43c7bb92919a4c3a87bbc472d6ff5f4c742580c41785d0de84a",
+    "patches/0016-loom-enrollment.patch": "06b759f5b9b83f9488f049de0936347997142d820bac1a91534f6871930766c8",
+    "patches/0017-hosted-vault.patch": "775dc1841212f1794a8b9288e448e5e98d9bb5ee1fe434bf2527e5edfdac8ff9",
+    "patches/0018-user-portal.patch": "137c4a6ff433f00bd2ff2579d76855d2fee57e2a2c5adc5859905e4b6d07d189",
+    "patches/0019-loom-enrollment.patch": "4dbf28102161c78dda8e4ec72b2598a2adc554f9c2063f484f541e6f853eba87",
+    "patches/0020-user-portal.patch": "793a3df73f8dc296b43151e631fdde047ed8dca42841e3705e1ac1e10c52c6bf",
+    "patches/0021-user-portal.patch": "5e03889c4b068cfc7ff9846a03cb02b5d33f42394daaa572e111917af66d54c1",
+    "series.txt": "a405f309fd20eb59b07a9723b76f539174edfdd695a9ecf72edacf69fe3b6e34",
+    "personal-history.bundle": "32d210eb87ac2365c3fda0438e0834ea31cf009551286bcf84baa8eb47e198bd"
+  }
+}

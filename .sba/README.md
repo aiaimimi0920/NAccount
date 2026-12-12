@@ -1,5 +1,27 @@
 # Cloudflare 部署与更新
 
+## 3.7.0：0055 与可选的跨应用退出
+
+原实例使用常规 `update`，先备份并核对迁移账本，迁移后与发布后分别核验保全。
+不再声明 3.6.1 的一次性只读修复，也不追认此前的历史保全。固定构建必须包含
+`0055_naccount_account_security.sql`。迁移新增活动、复核和注销参与表、触发器及两列绑定上下文；
+完整对账时读回所需列、索引和触发器。旧版进行中的绑定需重新发起。克隆预演清理来源浏览器会话、
+绑定请求、复核证明和通知任务，移除目标登记；安全活动随原数据核对。禁止用历史 repair 应用该迁移。
+
+可选 `vars.NACCOUNT_BACKCHANNEL_LOGOUT` 是管理员维护的非秘密列表，默认缺省。示例仅说明格式：
+
+```json
+[{ "clientId": "rp-client", "uri": "https://app.example.org/oidc/logout" }]
+```
+
+最多 64 个唯一 client，须单独核对 client 归属、目标为本环境受控公网域名及应用端接收合同；
+不得填写内网、元数据地址或代理转发端点。只允许 HTTPS 域名与简单路径，无端口、凭据、query 或 fragment。
+不得把示例作为生产配置。配置变更后旧任务不会改投新地址。实际发送不跟随重定向，单次限时 4 秒，
+每个成功写请求最多领取 8 个任务，首次失败后最早 30 秒、再失败最早 300 秒后重试，共最多 3 次；
+24 小时后停止投递，启用派发时分批清理。无流量时不会定时补发，不能把入队或 2xx 当成远端会话验收。
+日志只报 `BACKCHANNEL_LOGOUT_PENDING`、`BACKCHANNEL_LOGOUT_EXHAUSTED` 或
+`BACKCHANNEL_LOGOUT_DISPATCH_FAILED`，不含用户、地址和令牌。详见[应用接入](../docs/PUBLIC_INTEGRATION.md)。
+
 ## 3.6.1：核验一次保全未确认的 3.6.0 升级
 
 - `repair/preservation-readonly` 只接受 `NACCOUNT_PRESERVATION_FAILED` 的原 `update`

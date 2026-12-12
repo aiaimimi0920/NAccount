@@ -148,10 +148,18 @@ def record_recovery_point(settings, snapshot):
 
 
 BROWSER_SESSION_MIGRATION = '0054_naccount_browser_session.sql'
+ACCOUNT_SECURITY_MIGRATION = '0055_naccount_account_security.sql'
+SECURITY_INDEXES = ('idx_activity_owner', 'idx_activity_expiry', 'idx_step_up_expiry', 'idx_step_up_owner',
+                    'idx_logout_owner', 'idx_logout_due', 'idx_logout_expiry')
+SECURITY_TRIGGERS = ('na_activity_trim', 'na_browser_login', 'na_browser_revoke', 'na_browser_expire',
+                     'na_account_epoch', 'na_account_deleted', 'na_otp_changed', 'na_recovery_changed',
+                     'na_phone_added', 'na_phone_changed', 'na_linked', 'na_unlinked', 'na_passkey_added', 'na_passkey_removed')
 
 
 def release_migrations(release):
-    return source_migrations(release / 'source')
+    names = source_migrations(release / 'source')
+    require(ACCOUNT_SECURITY_MIGRATION in names, 'Release is missing the account security migration')
+    return names
 
 
 def source_migrations(source):
@@ -177,6 +185,15 @@ def check_migrations(settings, expected, *, complete=False):
                                    "tbl_name='naccount_browser_session' AND name IN (?,?)",
                         ['idx_browser_session_owner', 'idx_browser_session_expiry'])
         require(len(indexes) == 2, 'Browser session migration is missing required indexes')
+    if ACCOUNT_SECURITY_MIGRATION in applied:
+        query(settings, 'SELECT id,userId,kind,createdAt FROM naccount_activity LIMIT 0')
+        query(settings, 'SELECT proofHash,userId,binding,expiresAt,proofs,attempts FROM naccount_step_up LIMIT 0')
+        query(settings, 'SELECT sid,clientId,userId,securityVersion,registration,revokedAt,dueAt,attempts FROM naccount_logout LIMIT 0')
+        query(settings, 'SELECT securityVersion,browserSessionId FROM naccount_link_request LIMIT 0')
+        for kind, names in [('index', SECURITY_INDEXES), ('trigger', SECURITY_TRIGGERS)]:
+            found = query(settings, 'SELECT name FROM sqlite_master WHERE type=? AND name IN ('
+                          + ','.join('?' for _ in names) + ')', [kind, *names])
+            require({row['name'] for row in found} == set(names), 'Missing account security ' + kind)
     return applied
 
 
@@ -186,6 +203,8 @@ TRANSIENT_TABLES = {
     'naccount_security_request',
     'naccount_link_request',
     'naccount_browser_session',
+    'naccount_step_up',
+    'naccount_logout',
 }
 
 
@@ -276,6 +295,10 @@ def prove_rows(settings, witness, *, exact=False):
 
 def clear_preview_browser_sessions(settings):
     # Only called on the copied database, never against the source configuration.
+    for table in ('naccount_logout', 'naccount_step_up', 'naccount_link_request'):
+        if query(settings, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", [table]):
+            query(settings, 'DELETE FROM ' + sql_name(table))
+            require(not query(settings, 'SELECT 1 FROM ' + sql_name(table) + ' LIMIT 1'), 'Preview retained authentication state')
     if query(settings, "SELECT name FROM sqlite_master WHERE type='table' AND name='naccount_browser_session'"):
         query(settings, 'DELETE FROM naccount_browser_session')
         require(not query(settings, 'SELECT 1 FROM naccount_browser_session LIMIT 1'), 'Preview retained source browser sessions')
@@ -312,6 +335,7 @@ def isolated_settings(settings):
     import copy
     require(not public_domains.enabled(settings), 'A preview cannot inherit a production account domain')
     result = copy.deepcopy(settings);result['_sbaPreview'] = True
+    result['vars'].pop('NACCOUNT_BACKCHANNEL_LOGOUT', None)
     result['vars'].update({key: '' for key in ('GOOGLE_AUTH_CLIENT_ID', 'FACEBOOK_AUTH_CLIENT_ID', 'GITHUB_AUTH_CLIENT_ID', 'GITHUB_AUTH_APP_NAME', 'DISCORD_AUTH_CLIENT_ID', 'APPLE_AUTH_CLIENT_ID', 'COMPANY_LOGO_URL', 'COMPANY_EMAIL_LOGO_URL')})
     result['vars'].update(OIDC_AUTH_PROVIDERS=[], EMBEDDED_AUTH_ORIGINS=[], ENABLE_SAML_SP=False, ENABLE_SAML_SSO_AS_SP=False, EMAIL_PROVIDER_NAME='disabled-preview')
     result['server']['secretNames'] = []

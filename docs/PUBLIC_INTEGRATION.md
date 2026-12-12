@@ -28,6 +28,16 @@ code_challenge_method    = S256
 
 ## 2. 从登录到业务会话
 
+**邮箱邀请注册（3.7.0）：** 推荐继续使用托管 `/login?screen=signup` 并带齐授权参数。
+由 NAccount 收集邮箱、密码和邀请码，接入应用不在 URL、OAuth state、日志或客户端配置中传递邀请码。
+第三方和无密码登录仅适用于已有身份，不能用于新建账号。正常登录和换令牌的协议不变。
+
+已获准直接使用嵌入式注册的客户端，发布前需适配 `POST /embedded-auth/v1/:sessionId/sign-up`：
+在原 JSON 请求中增加必填字段 `invitationCode`（六位 ASCII 数字**字符串**，保留前导零），
+与 `email`、`password` 同级，不放在 `attributes`。托管表单提交同名字段。
+邀请码缺失、格式不符或校验失败返回 `403 NACCOUNT_INVITATION_INVALID`；
+遇到 `429 SECURITY_RATE_LIMITED` 时提示稍后再试，不自动重放注册请求。
+
 1. **开始交易。** 每次生成独立随机 `state`、PKCE `code_verifier`；`code_challenge = BASE64URL(SHA256(ASCII(code_verifier)))`，无 `=` 填充。将 `state`、verifier、创建时间、原 client 和 redirect 绑定本次本地交易；只把 challenge 送上浏览器。跳转至 discovery 的 `authorization_endpoint`，附上表中参数、`state`、`code_challenge`。需要托管面板的注册、找回密码按钮时可改用同 issuer 的 `/login`，参数及安全要求不变；见[面板及发起代码](UNIFIED_LOGIN.md#框架无关的发起示例)。
 2. **回调。** 只接受登记的 origin/path，拒绝重复 `code`/`state`/`error`、成功与错误并存、缺少或不匹配的 `state`、过期或已消费的交易。错误回跳同样校验 `state`。交易只消费一次，处理后从地址栏移除这些参数，禁止记入日志。
 3. **换令牌。** POST 到 discovery 的 `token_endpoint`，`Content-Type: application/x-www-form-urlencoded`。发送 `grant_type=authorization_code`、`code`、`code_verifier`、**原** `client_id`、**原** `redirect_uri`。用 form 编码器，不手拼参数。公开客户端选择 `token_endpoint_auth_method=none`：不加 `client_secret`，不发 Basic header。
@@ -58,3 +68,23 @@ curl.exe -fsS "https://auth.aiaimimi.com/account/config"
 ```
 
 首条不要加 `-L`：应为 302，`Location: https://auth.aiaimimi.com/account#`，无 `state`、无 `Set-Cookie`。Discovery 的 `issuer` 与所有端点必须在上述唯一 issuer，支持 `S256` 和 token 认证方法 `none`；JWKS 有可验证的 RSA 公钥；门户配置的 `redirectUri` 精确为 `https://auth.aiaimimi.com/account`。再用**本应用实际登记**完成一次系统浏览器登录、验签、userinfo、刷新（如申请）、撤销、登出及错误回跳。匿名检查、合成测试、邮件已投递和真实第三方授权分别记录。
+
+## 5. 可选的服务端退出通知
+
+3.7.0 默认无接收方。只在目标实例明确登记、本应用完成接收端验收且 discovery 同时声明
+`backchannel_logout_supported` 和 `backchannel_logout_session_supported` 时依赖该机制。
+它不同于第 3 节通过浏览器访问的退出返回地址。参考 [OIDC Back-Channel Logout](https://openid.net/specs/openid-connect-backchannel-1_0.html)。
+
+1. 让管理员为本环境的 client 登记独立、可直接 POST 的可信 HTTPS 路径。不要从登录请求、回调参数、
+   浏览器或令牌内容选择地址。旧登录不回填；参与应用在验证 ID Token 后，用 `(iss, client_id, sid)`
+   关联本地业务会话，用户身份仍用 `(iss, sub)`。不要把 sid 当作凭据或用户主键。
+2. 接收 `application/x-www-form-urlencoded` 的单个 `logout_token`。独立验证受信 JWKS 的
+   `RS256`、`kid`、`typ=logout+jwt`、精确 issuer 和本 client audience、近期 `iat`、`exp`、
+   非空 `jti` 和 `sid`。要求 `events` 含 `http://schemas.openid.net/event/backchannel-logout`
+   对应的空对象，禁止 `nonce`。不得接受 ID Token、access token 或使用通知建立新登录。
+3. 按上述会话键幂等失效所有匹配的本地会话，保留其他账号和其他浏览器。原子记录已处理的
+   `(iss,jti)`，短时保留已注销 sid 防止迟到的登录回调重建会话。成功或已经失效返回 200/204；
+   不要重定向、返回敏感细节或记录原始令牌。通知超时或重试可能重复，重试会生成新的签名和 jti。
+4. 验收同一人双浏览器、另一用户、单个/其他/全部退出、失效签名与不同 audience、重复通知、暂时不可用。
+   没有 sid、没有订阅或通知失败时保留本应用过期策略；敏感访问继续在线检查。示例接收逻辑仅见
+   `server/src/tests/logoutReceiver.ts` 测试夹具，不是生产接收服务。

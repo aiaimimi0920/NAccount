@@ -2,7 +2,7 @@
   "schemaVersion": 3,
   "id": "naccount-cloudflare",
   "name": "NAccount Cloudflare deployment",
-  "version": "3.6.1",
+  "version": "3.7.0",
   "entrypoint": "springbok.ps1",
   "runtime": { "runner": "windows-2025", "powershell": "5.1", "python": "3.12", "node": "22" },
   "actions": {
@@ -49,13 +49,6 @@
       "name": "从已确认零写入的域名预检恢复",
       "fromActions": ["update"],
       "fromErrorCodes": ["NACCOUNT_CONFIGURATION_FAILED"],
-      "secretNames": ["CLOUDFLARE_API_TOKEN"]
-    },
-    {
-      "id": "preservation-readonly",
-      "name": "只读核验当前数据与服务（不追认历史保全）",
-      "fromActions": ["update"],
-      "fromErrorCodes": ["NACCOUNT_PRESERVATION_FAILED"],
       "secretNames": ["CLOUDFLARE_API_TOKEN"]
     }
   ],

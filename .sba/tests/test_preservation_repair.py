@@ -10,11 +10,22 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import repair
 import springbok as sba
-from stack import StackError
+import preservation_repair as case
+from stack import StackError, scratch, write_json
 
 
 class PreservationRepairTests(unittest.TestCase):
     def setUp(self):
+        self.root = scratch('naccount-preservation-test-')
+        write_json(self.root / 'customizations/current.json', {'generation': case.GENERATION})
+        manifest = sba.read_json(sba.ROOT / '.sba/manifest.json')
+        manifest['version'] = '3.6.1'
+        manifest['repairs'].append({
+            'id': 'preservation-readonly', 'name': '只读核验当前数据与服务（不追认历史保全）',
+            'fromActions': ['update'], 'fromErrorCodes': ['NACCOUNT_PRESERVATION_FAILED'],
+            'secretNames': ['CLOUDFLARE_API_TOKEN'],
+        })
+        write_json(self.root / '.sba/manifest.json', manifest)
         self.settings = {
             'accountId': '1' * 32, 'database': {'id': '1' * 8 + '-2222-3333-4444-' + '5' * 12, 'name': 'naccount-db'},
             'kvId': '2' * 32, 'vars': {},
@@ -33,13 +44,18 @@ class PreservationRepairTests(unittest.TestCase):
                         'errorCode': 'NACCOUNT_PRESERVATION_FAILED'},
         }
 
-    def test_manifest_and_request_only_accept_the_fixed_parent(self):
+    def test_current_manifest_refuses_historical_repair(self):
         manifest = sba.read_json(sba.ROOT / '.sba/manifest.json')
-        self.assertIn({'id': 'preservation-readonly', 'name': '只读核验当前数据与服务（不追认历史保全）',
-                       'fromActions': ['update'], 'fromErrorCodes': ['NACCOUNT_PRESERVATION_FAILED'],
-                       'secretNames': ['CLOUDFLARE_API_TOKEN']}, manifest['repairs'])
+        self.assertNotIn('preservation-readonly', [item['id'] for item in manifest['repairs']])
         with patch.object(sba, 'clean'), patch.object(sba, 'git', return_value=self.request['sourceSha']):
-            self.assertEqual(sba.validated_request(self.request, sba.ROOT), self.request)
+            with self.assertRaisesRegex(StackError, 'Application or source identity mismatch'):
+                sba.validated_request(self.request, sba.ROOT)
+            with self.assertRaises(StackError):
+                sba.validated_request(dict(self.request, applicationVersion=manifest['version']), sba.ROOT)
+
+    def test_historical_request_only_accepts_the_fixed_parent(self):
+        with patch.object(sba, 'clean'), patch.object(sba, 'git', return_value=self.request['sourceSha']):
+            self.assertEqual(sba.validated_request(self.request, self.root), self.request)
             for section, name, value in (
                 (None, 'action', 'update'), (None, 'environment', 'preview'),
                 ('previous', 'sourceSha', 'f' * 40), ('previous', 'applicationVersion', '3.5.1'),
@@ -49,11 +65,9 @@ class PreservationRepairTests(unittest.TestCase):
                 request = copy.deepcopy(self.request)
                 (request if section is None else request[section])[name] = value
                 with self.subTest(name=name), self.assertRaises(StackError):
-                    sba.validated_request(request, sba.ROOT)
+                    sba.validated_request(request, self.root)
 
     def test_read_only_flow_fails_closed_on_drift(self):
-        import preservation_repair as case
-
         for failure in ('none', 'migration', 'portal', 'runtime', 'data', 'keys', 'admin', 'readiness', 'generation'):
             with self.subTest(failure=failure), ExitStack() as stack:
                 stack.enter_context(patch.dict(os.environ, {'SBA_EXECUTE': '1', 'CLOUDFLARE_API_TOKEN': 'fixture'}, clear=True))
@@ -76,7 +90,7 @@ class PreservationRepairTests(unittest.TestCase):
                 readiness = Mock(return_value=[{'id': 'oidc-discovery', 'passed': True}],
                                  side_effect=StackError('not ready') if failure == 'readiness' else None)
                 stages = []
-                run = lambda: repair.execute(self.request, self.settings, sba.ROOT,
+                run = lambda: repair.execute(self.request, self.settings, self.root,
                                              lambda stage, writes: stages.append((stage, writes)), admin, readiness)
                 if failure == 'none':
                     status, checks, extra = run()
@@ -85,7 +99,7 @@ class PreservationRepairTests(unittest.TestCase):
                         'oidc-discovery', 'read-only-verification', 'historical-preservation-unconfirmed',
                         'repair-completed', 'data-preserved', 'unchanged-resources-verified', 'service-ready'})
                     init.return_value.initialize.assert_called_once_with()
-                    migrations.assert_called_once_with(sba.ROOT / 'melody-auth')
+                    migrations.assert_called_once_with(self.root / 'melody-auth')
                     check_migrations.assert_called_once_with(self.settings, ['0054'], complete=True)
                     portal.assert_called_once_with(self.settings, case.lifecycle.query, read_only=True)
                     readiness.assert_called_once_with(self.settings)
@@ -97,8 +111,6 @@ class PreservationRepairTests(unittest.TestCase):
                 self.assertTrue(all(not writes for _, writes in stages))
 
     def test_runtime_witness_checks_version_domains_and_resource_identity(self):
-        import preservation_repair as case
-
         for failure in ('none', 'version', 'domains', 'database', 'namespace', 'admin-binding'):
             with self.subTest(failure=failure), ExitStack() as stack:
                 expected = {'compatibility_date': '2025-01-01', 'assets': {'binding': 'ASSETS'}}

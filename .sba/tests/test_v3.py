@@ -105,6 +105,54 @@ class LifecycleTests(unittest.TestCase):
                 self.assertFalse(query(self.settings, 'SELECT * FROM naccount_browser_session'))
                 life.prove_rows(self.settings, witness, exact=True)
 
+    def test_logout_registry_rejects_unsafe_locations_and_is_removed_from_preview(self):
+        entry = {'clientId': 'rp-client', 'uri': 'https://rp.example.test/api/logout'}
+        life.deploy.validate_logout_clients([entry])
+        for bad in (None, [entry, entry], [None], [{'uri': entry['uri']}], [entry] * 65):
+            with self.assertRaises(StackError):
+                life.deploy.validate_logout_clients(bad)
+        for uri in ('http://rp.example.test/logout', 'https://127.0.0.1/logout', 'https://user@rp.example.test/logout',
+                    'https://rp.example.test/logout?secret=value', 'https://rp.example.test/logout#fragment'):
+            with self.assertRaises(StackError):
+                life.deploy.validate_logout_clients([dict(entry, uri=uri)])
+        self.settings['vars']['NACCOUNT_BACKCHANNEL_LOGOUT'] = [entry]
+        self.assertNotIn('NACCOUNT_BACKCHANNEL_LOGOUT', life.isolated_settings(self.settings)['vars'])
+        self.assertEqual(self.settings['vars']['NACCOUNT_BACKCHANNEL_LOGOUT'], [entry])
+
+    def test_account_security_migration_gate_and_preview_cleanup(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE d1_migrations(id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE naccount_activity(id,userId,kind,createdAt);
+            CREATE TABLE naccount_step_up(proofHash,userId,binding,expiresAt,proofs,attempts);
+            CREATE TABLE naccount_logout(sid,clientId,userId,securityVersion,registration,revokedAt,dueAt,attempts);
+            CREATE TABLE naccount_link_request(securityVersion,browserSessionId);
+            INSERT INTO naccount_activity(kind) VALUES('login');
+            INSERT INTO naccount_logout(sid) VALUES('fixture');
+            INSERT INTO naccount_step_up(userId) VALUES(1);
+            INSERT INTO naccount_link_request(securityVersion) VALUES(0);
+        """)
+        names = [life.ACCOUNT_SECURITY_MIGRATION]
+        db.execute('INSERT INTO d1_migrations(name) VALUES(?)', names)
+        def query(_settings, sql, params=None):
+            return [dict(row) for row in db.execute(sql, params or [])]
+        with patch.object(life, 'query', side_effect=query):
+            with self.assertRaisesRegex(StackError, 'security index'):
+                life.check_migrations(self.settings, names, complete=True)
+            for name in life.SECURITY_INDEXES:
+                db.execute('CREATE INDEX ' + name + ' ON naccount_activity(id)')
+            with self.assertRaisesRegex(StackError, 'security trigger'):
+                life.check_migrations(self.settings, names, complete=True)
+            for name in life.SECURITY_TRIGGERS:
+                db.execute('CREATE TRIGGER ' + name + ' AFTER INSERT ON naccount_activity BEGIN SELECT 1; END')
+            self.assertEqual(life.check_migrations(self.settings, names, complete=True), names)
+            life.clear_preview_browser_sessions(self.settings)
+            for table in ('naccount_step_up', 'naccount_logout', 'naccount_link_request'):
+                self.assertFalse(query(self.settings, 'SELECT * FROM ' + table))
+            self.assertEqual(query(self.settings, 'SELECT kind FROM naccount_activity'), [{'kind': 'login'}])
+
     def test_migration_manifest_requires_contiguous_unique_file_numbers(self):
         folder = self.directory / 'source/server/migrations/sqlite'
         folder.mkdir(parents=True)
@@ -119,7 +167,12 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(StackError, 'missing the browser session migration'):
             life.release_migrations(self.directory)
         (folder / '0054_naccount_browser_session.sql').touch()
-        self.assertEqual(life.release_migrations(self.directory), [*previous, '0054_naccount_browser_session.sql'])
+        self.assertEqual(life.source_migrations(self.directory / 'source'), [*previous, life.BROWSER_SESSION_MIGRATION])
+        with self.assertRaisesRegex(StackError, 'missing the account security migration'):
+            life.release_migrations(self.directory)
+        (folder / '0055_naccount_account_security.sql').touch()
+        self.assertEqual(life.release_migrations(self.directory),
+                         [*previous, life.BROWSER_SESSION_MIGRATION, life.ACCOUNT_SECURITY_MIGRATION])
         (folder / '0002_duplicate.sql').touch()
         with self.assertRaises(StackError):
             life.release_migrations(self.directory)
