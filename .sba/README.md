@@ -1,5 +1,12 @@
 # Cloudflare 部署与更新
 
+## 3.8.0：Loom 绑定状态 S2S 对账与 Orchestrator 公开 SPA 客户端
+
+原实例使用常规 `update`，不改动 `.sba/deployment.json`、`manifest.runtime`、域名、Worker 名、D1、KV 或签名密钥。固定构建新增 `0056_naccount_loom_binding_status.sql`：
+
+1. 注册受限 S2S scope `loom.binding.status`，供受控 Orchestrator 通过 `POST /api/loom/v1/bindings/status`（`loom.binding.status.v1`，30 秒新鲜窗口）只读复核已登记 Loom 的 `{active | denied | revoked}` 状态与软删除账号一致性，不暴露公钥或令牌。
+2. 声明式幂等注册 `Orchestrator Hub (SPA)` 公开客户端（`clientId = orchestrator-hub-spa`，`type = spa`，授予 `openid` 与 `profile` scope，精确回调 `https://orch.yamiyu.com/auth/callback`），原数据库全部既有记录由 `snapshot_witness` / `prove_rows` 保全核对，克隆预演继续由 `isolate_apps` 自动停用非后台客户端。
+
 ## 3.7.0：0055 与可选的跨应用退出
 
 原实例使用常规 `update`，先备份并核对迁移账本，迁移后与发布后分别核验保全。
