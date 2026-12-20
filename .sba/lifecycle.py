@@ -205,6 +205,7 @@ TRANSIENT_TABLES = {
     'naccount_browser_session',
     'naccount_step_up',
     'naccount_logout',
+    'naccount_user_app_binding',
 }
 
 
@@ -295,7 +296,7 @@ def prove_rows(settings, witness, *, exact=False):
 
 def clear_preview_browser_sessions(settings):
     # Only called on the copied database, never against the source configuration.
-    for table in ('naccount_logout', 'naccount_step_up', 'naccount_link_request'):
+    for table in ('naccount_logout', 'naccount_step_up', 'naccount_link_request', 'naccount_user_app_binding'):
         if query(settings, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", [table]):
             query(settings, 'DELETE FROM ' + sql_name(table))
             require(not query(settings, 'SELECT 1 FROM ' + sql_name(table) + ' LIMIT 1'), 'Preview retained authentication state')
