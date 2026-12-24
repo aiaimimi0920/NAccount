@@ -67,3 +67,39 @@ def result_diagnostics(stage, error, duration_ms=None):
     if type(duration_ms) is int:
         diagnostics['durationMs'] = min(max(0, duration_ms), 3600000)
     return diagnostics
+
+
+class Timeline:
+    """Bounded v3 stage observations, never exception text or configuration."""
+    def __init__(self, started):
+        self.started = started
+        self.rows = []
+        self.counts = {}
+
+    def enter(self, name, now):
+        offset = min(3600000, int((now - self.started) * 1000))
+        if self.rows:
+            self.rows[-1]['durationMs'] += offset
+        count = self.counts[name] = self.counts.get(name, 0) + 1
+        self.rows.append({'id': name if count == 1 else f'{name}-{count}', 'status': 'succeeded',
+                          'effects': 'COMMITTED' if name in ('auth-publish', 'admin-publish', 'admin-bootstrap',
+                                                             'server-publish') else 'NONE', 'durationMs': -offset})
+
+    def finish(self, result, now):
+        if not self.rows:
+            self.enter('unconfirmed', self.started)
+        elapsed = min(3600000, int((now - self.started) * 1000))
+        last = self.rows[-1]
+        last['durationMs'] += elapsed
+        diag = result.setdefault('diagnostics', {})
+        diag.update(durationMs=elapsed, stages=self.rows)
+        if result['status'] in ('failed', 'unknown'):
+            unknown = result['status'] == 'unknown'
+            last.update(status=result['status'], effects='POSSIBLE' if unknown else 'NONE')
+            category = 'WRITE_UNCONFIRMED' if unknown else 'EXECUTION_UNCONFIRMED'
+            if last['id'] in ('server-build', 'admin-build'):
+                category = 'BUILD_FAILURE'
+            elif last['id'] in ('modules-verification', 'readiness', 'migration-verification', 'preservation'):
+                category = 'VERIFICATION_FAILURE'
+            diag.update(failedStep=last['id'], category=category, effects=last['effects'], retryable=False,
+                        recovery='RECONCILE_REQUIRED' if unknown else 'MANUAL_REVIEW')

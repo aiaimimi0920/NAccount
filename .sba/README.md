@@ -1,5 +1,13 @@
 # Cloudflare 部署与更新
 
+## 3.10.0：SpringBok 正式发布使用预检制品
+
+原实例走 `update`，不换运行环境、资源声明、域名、D1、KV 或签名密钥。先按 [SpringBok 接入步骤](SPRINGBOK.md#3100-接入步骤) 核对执行器、预检策略和私有制品库；尚未接入时不要提交生产计划。下文旧版本关于执行器兼容、默认诊断和构建方式的说明仅为历史记录。
+
+- 认证 Worker 和 Vite 静态资源共用一个 `auth-worker` 制品，按精确字节发布。差异计划只能跳过这次认证上传，不能跳过备份、迁移、身份核对、后台发布和最终读回。
+- 后台的 `NEXT_PUBLIC_CLIENT_ID` 等必须来自实例。预检仅构建验证后台，不分发测试后台；正式流程读取 D1 中唯一的真实客户端后再构建。管理员密码、S2S 密钥、KV 和数据库快照均不进入制品。
+- `verify`、`preview`、`destroy-preview`、定向 `repair` 不接受 `executionPlan`。预演仍使用隔离入口和独立状态。本地 `deploy.ps1` 命令不替代 SpringBok 的批准计划。`deployed-unverified` 不表示登录、邮件或第三方回调已通过真人验收。
+
 ## 3.8.0：Loom 绑定状态 S2S 对账与 Orchestrator 公开 SPA 客户端
 
 原实例使用常规 `update`，不改动 `.sba/deployment.json`、`manifest.runtime`、域名、Worker 名、D1、KV 或签名密钥。固定构建新增 `0056_naccount_loom_binding_status.sql`：

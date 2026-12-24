@@ -1,0 +1,38 @@
+name: NAccount SBA preflight
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Require a first attempt on the exact protected commit tag
+        shell: powershell
+        run: |
+          if ($env:GITHUB_RUN_ATTEMPT -ne '1' -or $env:GITHUB_REF -cne "refs/tags/sba-preflight-$env:GITHUB_SHA") { exit 1 }
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12.10'
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '22.22.2'
+          package-manager-cache: false
+      - name: Build both components without deployment secrets and verify the auth payload
+        shell: powershell
+        env:
+          PYTHONUTF8: '1'
+          NACCOUNT_TEMP: ${{ runner.temp }}/na-preflight
+        run: |
+          python -B -s .sba/preflight.py --source-sha $env:GITHUB_SHA --output "$env:RUNNER_TEMP/module-auth-worker"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          path: ${{ runner.temp }}/module-auth-worker
+          archive: false
+          if-no-files-found: error
+          retention-days: 2

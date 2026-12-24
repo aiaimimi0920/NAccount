@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import copy
 import json
 import os
@@ -12,18 +13,21 @@ import time
 from urllib.request import Request, urlopen
 
 import cloudflare as deploy
+import auth_artifact
+import preflight
+import promotion
 import lifecycle
 import admin_bootstrap
 import repair
 import public_domains
-from diagnostics import result_diagnostics, result_error
+from diagnostics import Timeline, result_diagnostics, result_error
 from stack import ROOT, Stack, StackError, atomic_json, clean, git, read_json, scratch, write_json
 
 ERROR_CODES = {stage: f'NACCOUNT_{stage.upper().replace("-", "_")}_FAILED' for stage in (
     'request', 'configuration', 'credentials', 'upstream', 'server-build', 'keys',
     'server-publish', 'admin-config', 'admin-build', 'admin-publish', 'readiness',
     'snapshot', 'copy', 'migration-preflight', 'migration-verification', 'preservation', 'isolation',
-    'cleanup', 'admin-bootstrap')}
+    'cleanup', 'admin-bootstrap', 'auth-publish', 'modules-verification', 'data-config')}
 
 
 def validated_request(value: dict, root: Path) -> dict:
@@ -32,6 +36,10 @@ def validated_request(value: dict, root: Path) -> dict:
               'applicationVersion', 'environment', 'configuration', 'previous'}
     if value.get('action') in ('preview', 'destroy-preview', 'repair'):
         fields.add('context')
+    if value.get('action') in ('deploy', 'update'):
+        fields.add('executionPlan')
+        auth_artifact.validate_plan(value.get('executionPlan'), value['action'])
+        preflight.verify_pipeline(root)
     if set(value) != fields or value.get('schemaVersion') != 3:
         raise StackError('Invalid SBA request')
     if value['action'] not in ('deploy', 'update', 'verify', 'preview', 'destroy-preview', 'repair'):
@@ -191,7 +199,9 @@ def execute(value: dict, root: Path = ROOT, *, on_stage=lambda _stage, _writes: 
     on_stage('upstream', False)
     Stack(root).initialize()
     on_stage('server-build', False)
-    server = deploy.build(root, settings, 'server')
+    plan = None if preview else promotion.Promotion(request, settings)
+    server = plan.prepare(root) if plan else deploy.build(root, settings, 'server')
+    writing = plan.writing if plan else lambda *_: nullcontext()
     expected_migrations = lifecycle.release_migrations(server)
     generated = admin_bootstrap.material(server, bootstrap_password) if bootstrap else None
     bootstrap_password = None
@@ -227,51 +237,64 @@ def execute(value: dict, root: Path = ROOT, *, on_stage=lambda _stage, _writes: 
             lifecycle.prove_rows(settings, snapshot['witness'])
             lifecycle.require(lifecycle.check_migrations(settings, expected_migrations) == original_migrations,
                               'Preview migration history differs from source')
-    if request['action'] in ('deploy', 'preview'):
-        on_stage('keys', True)
+    if not preview:
+        on_stage('data-config', False)
+    with writing('data-prepare', 'data'):
+        if request['action'] in ('deploy', 'preview'):
+            on_stage('keys', True)
+            if preview:
+                lifecycle.require(deploy.cloud_api(settings, f"/storage/kv/namespaces/{settings['kvId']}/keys?limit=1") == [], 'Preview KV must be empty')
+            initialized = deploy.bootstrap_keys(server)
+            if preview:
+                lifecycle.require(initialized.get('state') == 'initialized', 'Preview must have newly generated keys')
+        on_stage('server-publish', True)
+        deploy.wrangler(server / 'source', 'server', ['d1', 'migrations', 'apply', 'DB', '--remote'], settings, cloud=True)
+        on_stage('migration-verification', True)
+        lifecycle.check_migrations(settings, expected_migrations, complete=True)
+        checks = [{'id': 'migration-verified', 'passed': True}]
+        if snapshot:
+            on_stage('preservation', True)
+            lifecycle.prove_rows(settings, snapshot['witness'])
+            checks.extend({'id': name, 'passed': True} for name in (('snapshot-copied',) if preview else ('backup-created', 'data-preserved')))
         if preview:
-            lifecycle.require(deploy.cloud_api(settings, f"/storage/kv/namespaces/{settings['kvId']}/keys?limit=1") == [], 'Preview KV must be empty')
-        initialized = deploy.bootstrap_keys(server)
-        if preview:
-            lifecycle.require(initialized.get('state') == 'initialized', 'Preview must have newly generated keys')
-    # 迁移、备份和幂等均属于应用；平台只知道 update/deploy 动作。
-    on_stage('server-publish', True)
-    deploy.wrangler(server / 'source', 'server', ['d1', 'migrations', 'apply', 'DB', '--remote'], settings, cloud=True)
-    on_stage('migration-verification', True)
-    lifecycle.check_migrations(settings, expected_migrations, complete=True)
-    checks = [{'id': 'migration-verified', 'passed': True}]
-    if snapshot:
-        on_stage('preservation', True)
-        lifecycle.prove_rows(settings, snapshot['witness'])
-        checks.extend({'id': name, 'passed': True} for name in (('snapshot-copied',) if preview else ('backup-created', 'data-preserved')))
-    if preview:
-        on_stage('isolation', True)
-        lifecycle.isolate_apps(settings)
-        lifecycle.clear_preview_browser_sessions(settings)
-    import portal
-    if key_witness is not None:
-        post_witness = portal.expected_rows_after_cutover(settings, snapshot['witness'], database_query)
-    portal.configure(settings, database_query, preview=preview)
-    if bootstrap:
-        on_stage('admin-bootstrap', True)
-        checks.append(admin_bootstrap.initialize(settings, generated, database_query))
-        generated = None
-    if key_witness is None:
-        deploy.publish(server, migrate=False)
-    else:
-        deploy.publish(server, migrate=False, portal_read_only=True, expected_domains={'server': original_domains['server']})
+            on_stage('isolation', True)
+            lifecycle.isolate_apps(settings)
+            lifecycle.clear_preview_browser_sessions(settings)
+        import portal
+        if key_witness is not None:
+            post_witness = portal.expected_rows_after_cutover(settings, snapshot['witness'], database_query)
+        on_stage('data-config', True)
+        portal.configure(settings, database_query, preview=preview)
+        if bootstrap:
+            on_stage('admin-bootstrap', True)
+            checks.append(admin_bootstrap.initialize(settings, generated, database_query))
+            generated = None
+    if not plan or not plan.skip:
+        on_stage('auth-publish', True)
+        with writing('auth-publish', 'server'):
+            deploy.publish(server, migrate=False, portal_read_only=not preview,
+                           expected_domains={'server': original_domains['server']} if original_domains else None)
     on_stage('admin-config', True)
-    settings, secret = configure_admin(settings, read_only=True) if key_witness is not None else configure_admin(settings)
+    if key_witness is not None:
+        settings, secret = configure_admin(settings, read_only=True)
+    else:
+        with writing('admin-callbacks', 'data'):
+            settings, secret = configure_admin(settings)
     on_stage('admin-build', True)
     admin = deploy.build(root, settings, 'admin')
-    with deploy.temporary_secret('SERVER_CLIENT_SECRET', secret):
-        on_stage('admin-publish', True)
+    on_stage('admin-publish', True)
+    with writing('admin-publish', 'admin'), deploy.temporary_secret('SERVER_CLIENT_SECRET', secret):
         if key_witness is None:
             deploy.publish(admin, migrate=False)
         else:
             deploy.publish(admin, migrate=False, expected_domains={'admin-panel': original_domains['admin']})
     on_stage('readiness', True)
     checks.extend(readiness(settings))
+    if plan:
+        on_stage('modules-verification', True)
+        plan.verify_auth(server)
+        plan.verify_admin(settings, admin)
+        checks.extend({'id': name, 'passed': True} for name in ('plan-applied', 'modules-verified'))
     if key_witness is not None:
         on_stage('preservation', True)
         lifecycle.prove_rows(settings, post_witness)
@@ -299,10 +322,13 @@ def main() -> int:
     result = {key: request.get(key) for key in ('schemaVersion', 'taskId', 'action', 'sourceSha', 'applicationVersion')}
     progress = {'stage': 'unconfirmed', 'writes': None}
     started = time.monotonic()
+    timeline = Timeline(started) if 'executionPlan' in request else None
     def on_stage(stage, writes):
         if stage not in ERROR_CODES or not isinstance(writes, bool) or (progress['writes'] is True and not writes):
             raise StackError('Invalid execution progress')
         progress.update(stage=stage, writes=writes)
+        if timeline:
+            timeline.enter(stage, time.monotonic())
     try:
         status, checks, lifecycle_result = execute(request, on_stage=on_stage)
         result.update(status=status, checks=checks)
@@ -315,12 +341,14 @@ def main() -> int:
         result.update(status='unknown' if possible_writes and os.environ.get('SBA_EXECUTE') == '1' and request.get('action') in ('deploy', 'update', 'preview', 'destroy-preview', 'repair') else 'failed',
                       checks=[] if possible_writes else [{'id': 'cloud-writes-not-started', 'passed': True}],
                       errorCode=result_error(ERROR_CODES.get(progress['stage'], 'NACCOUNT_EXECUTION_FAILED'), error))
-        if args.diagnostics:
+        if args.diagnostics or timeline:
             diag = result_diagnostics(progress['stage'], error, int((time.monotonic() - started) * 1000))
             if diag:
                 result['diagnostics'] = diag
         print('NACCOUNT_EXECUTION_FAILED; preserve the runner diagnostics and do not replay cloud writes', file=sys.stderr)
         code = 1
+    if timeline:
+        timeline.finish(result, time.monotonic())
     atomic_json(args.result, result)
     return code
 

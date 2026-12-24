@@ -18,7 +18,7 @@ assert.deepEqual(cfg.routes, []);
 const { Miniflare, convertV4MiniflareOptions } = createRequire(path.join(server, 'package.json'))('miniflare');
 // Disable the host's default download of Request.cf metadata as well as Worker egress.
 const mf = new Miniflare(convertV4MiniflareOptions({ host: '127.0.0.1', cf: false, workers: [{
-  modules: true, script: await read(path.join(release, 'dry-run', 'server', 'naccount-public-entry.js')),
+  modules: true, script: await read(cfg.no_bundle ? path.join(server, cfg.main) : path.join(release, 'dry-run', 'server', 'naccount-public-entry.js')),
   name: cfg.name, compatibilityDate: cfg.compatibility_date, compatibilityFlags: cfg.compatibility_flags,
   bindings: vars, d1Databases: ['DB'], kvNamespaces: ['KV'],
   assets: { ...assets, directory: path.join(server, assets.directory),

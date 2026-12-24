@@ -11,6 +11,10 @@ registerHooks({ resolve(specifier, context, next) {
 const { default: worker } = await import('../account_entry.mjs');
 const issuer = 'https://auth.example.test', entry = 'https://account.example.test';
 const env = { AUTH_SERVER_URL: issuer, NACCOUNT_ENTRY_ORIGIN: entry, ASSETS: { fetch: () => new Response('asset') } };
+const plain = await worker.fetch(new Request(issuer + '/account'), { AUTH_SERVER_URL: issuer }, {});
+assert.equal(await plain.text(), 'app:/account');
+const incomplete = await worker.fetch(new Request(entry + '/account'), { ...env, NACCOUNT_ENTRY_ORIGIN: '' }, {});
+assert.equal(incomplete.status, 404);
 const fetchAt = (url, method = 'GET') => worker.fetch(new Request(url, { method, headers: { 'X-Forwarded-Host': 'other.example.test' } }), env, {});
 for (const method of ['GET', 'HEAD']) {
   const res = await fetchAt(`${entry}/?return_to=https://elsewhere.test&code=ignored#private`, method);

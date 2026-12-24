@@ -54,6 +54,11 @@ class SpringBokTests(unittest.TestCase):
             self.assertEqual(sba.validated_request(value, sba.ROOT)['configuration'], settings)
 
     def setUp(self):
+        planned = patch.object(sba.promotion, 'Promotion')
+        self.plan = planned.start().return_value
+        self.addCleanup(planned.stop)
+        self.plan.skip = False
+        self.plan.prepare.side_effect = lambda root: sba.deploy.build(root, self.settings, 'server')
         configured = patch.object(portal, 'configure')
         self.portal_configuration = configured.start()
         self.addCleanup(configured.stop)
@@ -73,6 +78,8 @@ class SpringBokTests(unittest.TestCase):
                          'admin': {'name': 'naccount-admin', 'url': 'https://admin.example.com', 'spaClientId': '', 's2sClientId': ''},
                          'vars': {'SUPPORTED_LOCALES': ['en', 'zh']}}
         self.request = {'schemaVersion': 3, 'taskId': 'sba-test-01', 'action': 'deploy',
+                        'executionPlan': {'runId': 1, 'buildKey': 'c' * 64, 'skip': [], 'observationDigest': None,
+                                          'artifacts': [{'id': 'auth-worker', 'size': 1, 'sha256': 'd' * 64}]},
                         'repository': 'aiaimimi0920/NAccount', 'sourceSha': 'a' * 40,
                         'applicationId': 'naccount-cloudflare', 'applicationVersion': json.loads((sba.ROOT / '.sba/manifest.json').read_text(encoding='utf-8'))['version'],
                         'environment': 'acceptance', 'configuration': self.settings, 'previous': None}
@@ -198,7 +205,7 @@ class SpringBokTests(unittest.TestCase):
     def test_update_preserves_keys_and_orders_server_before_admin(self):
         self.request['action'] = 'update'
         calls = []
-        def publish(release, *, migrate):
+        def publish(release, *, migrate, **kwargs):
             calls.append((release, migrate))
         with patch.object(sba, 'validated_request', return_value=self.request), \
                 patch.dict(os.environ, {'SBA_EXECUTE': '1', 'CLOUDFLARE_API_TOKEN': 'test-only', 'SERVER_CLIENT_SECRET': 'prior-value'}), \
@@ -216,6 +223,34 @@ class SpringBokTests(unittest.TestCase):
         self.assertEqual(calls, [(Path('server-release'), False), (Path('admin-release'), False)])
         self.assertEqual(status, 'deployed-unverified')
         self.assertIn({'id': 'migration-verified', 'passed': True}, checks)
+
+    def test_skip_only_omits_auth_upload_and_never_omits_data_or_verification(self):
+        self.request['action'] = 'update'
+        self.request['executionPlan'].update(skip=['auth-worker'], observationDigest='e' * 64)
+        self.plan.skip = True
+        self.plan.prepare.side_effect = None
+        self.plan.prepare.return_value = Path('live-server')
+        with ExitStack() as st:
+            stub = lambda obj, method, **kw: st.enter_context(patch.object(obj, method, **kw))
+            st.enter_context(patch.dict(os.environ, {'SBA_EXECUTE': '1', 'CLOUDFLARE_API_TOKEN': 'fixture'}))
+            stub(sba, 'validated_request', return_value=self.request)
+            stub(sba, 'Stack')
+            backup = stub(sba.lifecycle, 'export_snapshot', return_value={'witness': {}})
+            stub(sba.lifecycle, 'record_recovery_point')
+            prove = stub(sba.lifecycle, 'prove_rows')
+            migrate = stub(sba.deploy, 'wrangler')
+            build = stub(sba.deploy, 'build', return_value=Path('admin'))
+            publish = stub(sba.deploy, 'publish')
+            stub(sba, 'configure_admin', return_value=(self.settings, 'fixture'))
+            stub(sba, 'readiness', return_value=[])
+            _, checks, _ = sba.execute(self.request)
+        backup.assert_called_once(); prove.assert_called_once(); migrate.assert_called_once()
+        build.assert_called_once_with(sba.ROOT, self.settings, 'admin')
+        publish.assert_called_once_with(Path('admin'), migrate=False)
+        self.plan.verify_auth.assert_called_once_with(Path('live-server'))
+        self.plan.verify_admin.assert_called_once_with(self.settings, Path('admin'))
+        self.assertTrue({'backup-created', 'data-preserved', 'plan-applied', 'modules-verified'} <=
+                        {row['id'] for row in checks if row['passed']})
 
     def test_update_stops_at_migration_boundary_without_publishing(self):
         self.request['action'] = 'update'

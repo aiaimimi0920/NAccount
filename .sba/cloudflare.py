@@ -42,7 +42,13 @@ def temporary_secret(name: str, value: str):
 
 def deployment_tools_hash():
     folder = Path(__file__).parent
-    return sha(b'\0'.join((folder / name).read_bytes() for name in ('cloudflare.py', 'lifecycle.py', 'springbok.py', 'repair.py', 'security_migration_repair.py', 'readiness_repair.py', 'public_domain_repair.py', 'portal.py', 'diagnostics.py', 'admin_bootstrap.py', 'admin_bootstrap.mjs', 'public_domains.py', 'public_readiness.py', 'account_entry.mjs')))
+    return sha(b'\0'.join((folder / name).read_bytes() for name in DEPLOYMENT_TOOLS))
+
+
+DEPLOYMENT_TOOLS = ('cloudflare.py', 'lifecycle.py', 'springbok.py', 'repair.py', 'security_migration_repair.py',
+                    'readiness_repair.py', 'public_domain_repair.py', 'portal.py', 'diagnostics.py', 'admin_bootstrap.py',
+                    'admin_bootstrap.mjs', 'public_domains.py', 'public_readiness.py', 'account_entry.mjs',
+                    'auth_artifact.py', 'preflight.py', 'promotion.py', 'checkpoints.py')
 
 
 def config(path: Path, component: str) -> dict:
@@ -223,6 +229,9 @@ def app_command(source: Path, role: str, command: list[str], settings: dict,
                 *, secret_input: bytes | None = None, cloud: bool = False) -> bytes:
     env = os.environ.copy()
     env.pop('ADMIN_BOOTSTRAP_PASSWORD', None)
+    for key in list(env):
+        if key.startswith(('SBA_', 'ACTIONS_', 'GITHUB_')):
+            env.pop(key, None)
     env.update({"CI": "true", "WRANGLER_SEND_METRICS": "false", "NEXT_TELEMETRY_DISABLED": "1",
                 "CLOUDFLARE_ACCOUNT_ID": settings["accountId"]})
     # Keep dependency caches and logs with isolated artifacts, not the user's global cache.
@@ -281,6 +290,10 @@ def build(root: Path, settings: dict, component: str) -> Path:
         app_command(source, role, ["npm", "run", "type:check"], settings)
         app_command(source, role, ["npm", "run", "cf:build" if role == "admin-panel" else "build"], settings)
         wrangler(source, role, ["deploy", "--dry-run", "--outdir", str(release / "dry-run" / role)], settings)
+    return seal(release)
+
+
+def seal(release: Path) -> Path:
     receipt = read_json(release / "release.json")
     if receipt["deploymentScriptSha256"] != deployment_tools_hash() or receipt["stackScriptSha256"] != sha((ROOT / "scripts/stack.py").read_bytes()):
         raise StackError("Deployment tools changed during build; rebuild before publishing")

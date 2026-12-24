@@ -116,7 +116,7 @@ def domains(settings):
     raise StackError('Repair domain inventory incomplete')
 
 
-def worker(settings, role):
+def worker(settings, role, *, workers_dev=False):
     path = '/workers/scripts/' + settings[role]['name']
     configuration = deploy.cloud_api(settings, path + '/settings')
     subdomain = deploy.cloud_api(settings, path + '/subdomain')
@@ -128,7 +128,7 @@ def worker(settings, role):
     require(isinstance(version_id, str) and re.fullmatch(r'[a-f0-9-]{36}', version_id))
     version = deploy.cloud_api(settings, path + '/versions/' + version_id)
     require(version['id'] == version_id)
-    require(subdomain.get('enabled') is False and subdomain.get('previews_enabled') is False)
+    require(subdomain.get('enabled') is workers_dev and subdomain.get('previews_enabled') is False)
     return {'settings': configuration, 'subdomain': subdomain, 'deployment': current, 'version': version}
 
 

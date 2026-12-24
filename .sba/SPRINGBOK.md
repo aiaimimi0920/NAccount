@@ -1,5 +1,35 @@
 # SpringBok 联合部署接入
 
+## 3.10.0 接入步骤
+
+依据 SpringBok `90e346cf` 的 SBA v3 pipeline、检查点和结果合同。保留 `naccount-cloudflare`、Windows 2025 / PowerShell 5.1 / Python 3.12 / Node 22、资源声明 v2 和已有修复白名单。以下是**上线前提**，不是线上已完成的操作。
+
+1. **审阅并锁定候选。** `python -B .sba/preflight.py --describe` 输出必须等于 `manifest.pipeline`。`lockDigest` 为当前 `stack.lock.json` 的 SHA-256（锁定源树与两套 npm 锁）；工具链、非秘密参数、入口与制品格式按 `preflight.pipeline` 计算。变更输入时重新审阅摘要，破坏制品兼容性时同时升模块版本；不要手改补丁生成物。控制面先切换支持 pipeline、检查点和阶段诊断的固定执行器。不要改现有实例的 runtime 或 declaration。
+2. **登记预检。** 在默认分支启用 `.github/workflows/sba-preflight.yml`。核对 `aiaimimi0920/NAccount`、真实 repositoryId、workflowId 和 `git rev-parse <approved-sha>:.github/workflows/sba-preflight.yml` 得到的 Git blob SHA，在 `SBA_PREFLIGHT_POLICY` 的 `required` 或覆盖目标环境的 `selected` 中登记。保护不可移动的轻量标签 `sba-preflight-<40位提交SHA>`，只在该标签触发 `workflow_dispatch`。必须是同仓同提交、24 小时内首轮成功；普通 CI、重跑、过期证明不算。工作流仅需 contents:read，无 OIDC、生产凭据或桶权限。
+3. **发布不可变制品。** 运维侧独立受信发布器从已核准的运行取得唯一原始文件 `module-auth-worker`（不是 zip），核验来源、大小和 SHA-256。由受信侧根据已核准的 `{repository,repositoryId,sourceSha,workflowId,workflowBlobSha,runId,pipeline}` 调用 SpringBok `sdk/builds.mjs` 的 `publishBuild(SBA_BUILDS, identity, {'auth-worker': bytes})`，其中 bytes 是 Uint8Array。不得从候选自报内容推导批准身份或授予候选写桶权限。无索引或无预检必须阻断。
+4. **选择全量或差异计划。** 首次接入、首发、域名切换和无业务绑定时需要完整制品。共享控制面若只有 EasyProxy 专用 `SBA_ENGINE`，不能用它判断 NAccount，也不要为此关闭其他应用的绑定；先提供按仓库隔离的适配器或使用独立无绑定环境。差异适配器必须实查该实例版本、绑定、兼容性及完整字节，旧版本没有可验证索引时返回未命中。平台独立复核计划；应用只执行已批准的 `skip`，不自行推测命中。
+5. **核验回执。** 执行器只下发未跳过的 `SBA_BUILD_DIR/module-auth-worker`。制品为按键排序、无空白的 ASCII JSON，值为标准 Base64；包含一个 `naccount-auth.mjs` 和入口尾注列出的静态文件。按 `auth_artifact.py` 原样重建，拒绝额外模块、越界路径、链接、截断和大小或摘要差异。发布采用 `no_bundle`，Wrangler dry-run 输出须与批准脚本逐字节一致。跳过上传时在写前从 Cloudflare 单模块响应与公开静态文件重建，核对运行配置和活动版本；所有路径在发布后再查。需要 Worker 设置、版本、域名、脚本、D1 和 KV 的相应读取权限。读取失败或内容不一致即停止，不能转为覆盖发布。
+
+### 写入边界与恢复
+
+正式发布依次为 D1/KV 准备、认证上传（可跳过）、需要更新的后台回调、后台发布设置检查点。每段开始和完成均等待 `SBA_CHECKPOINT_DIR` 的对应空文件确认；序号连续，资源摘要仅基于迁移名称、系统键名集合或 Worker 版本与资源身份，不包含键值、用户数据或导出。检查点仅记录写入进度，不代替数据保全、域名、绑定和线上字节核验。写前失败可核对 `cloud-writes-not-started`；写入可能发生后失败为 `unknown`，保留已确认意图、备份和原任务，人工对账。没有实现写锁转交，不声明 `recover`，也不自动回滚或重复提交。
+
+正式计划默认返回脱敏阶段耗时和失败分类。仅在 `plan-applied`、`modules-verified` 以及更新时的 `backup-created`、`data-preserved` 等核验全部通过后返回 `deployed-unverified`。随后核对平台任务与独立 `verify`，再单独验收真实登录、邮件及回调。
+
+### 本地验证（无云端写入）
+
+在仓库根运行 `python -m unittest discover -s tests -v`、`node .sba/tests/account_entry.test.mjs` 和 `node ../SpringBok/pages/check-example.mjs .`。对已提交的干净候选，可用下列 PowerShell 命令在无部署凭据的固定工具链下构建与检查；本地通过不是 GitHub 预检证明或真实 R2、Cloudflare 验收。
+
+```powershell
+$dir = Join-Path 'C:/Users/Public/nas_home/AI/GameEditor/linshi' ('na-check-' + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $dir | Out-Null
+python -B -s .sba/preflight.py --source-sha (git rev-parse HEAD) --output (Join-Path $dir 'module-auth-worker')
+if ($LASTEXITCODE -ne 0) { throw 'Preflight failed' }
+node .sba/tests/springbok_contract.mjs ../SpringBok $dir
+```
+
+## 历史接入记录
+
 3.5.0 正式域名切换请先读 [同实例迁移与验收](README.md#350在原实例切换正式域名)。以下历史记录中的硬性地址、资源与版本仅对应各自当时的实例；不要将其当成当前生产配置。
 
 ## NACCOUNT-SBA-V3-S02：SpringBok OPT-01～OPT-08（`d591242`）契约对齐（2026-11-22）
