@@ -149,6 +149,10 @@ def record_recovery_point(settings, snapshot):
 
 BROWSER_SESSION_MIGRATION = '0054_naccount_browser_session.sql'
 ACCOUNT_SECURITY_MIGRATION = '0055_naccount_account_security.sql'
+API_KEY_MIGRATION = '0058_naccount_api_key.sql'
+API_KEY_INDEXES = ('naccount_api_key_owner', 'naccount_key_proof_exp', 'naccount_key_code_exp', 'naccount_key_events')
+API_KEY_TRIGGERS = ('naccount_key_created', 'naccount_key_changed', 'naccount_key_used',
+                    'naccount_key_invalidated', 'naccount_key_unbound')
 SECURITY_INDEXES = ('idx_activity_owner', 'idx_activity_expiry', 'idx_step_up_expiry', 'idx_step_up_owner',
                     'idx_logout_owner', 'idx_logout_due', 'idx_logout_expiry')
 SECURITY_TRIGGERS = ('na_activity_trim', 'na_browser_login', 'na_browser_revoke', 'na_browser_expire',
@@ -159,6 +163,7 @@ SECURITY_TRIGGERS = ('na_activity_trim', 'na_browser_login', 'na_browser_revoke'
 def release_migrations(release):
     names = source_migrations(release / 'source')
     require(ACCOUNT_SECURITY_MIGRATION in names, 'Release is missing the account security migration')
+    require(API_KEY_MIGRATION in names, 'Release is missing the API key migration')
     return names
 
 
@@ -190,14 +195,28 @@ def check_migrations(settings, expected, *, complete=False):
         query(settings, 'SELECT proofHash,userId,binding,expiresAt,proofs,attempts FROM naccount_step_up LIMIT 0')
         query(settings, 'SELECT sid,clientId,userId,securityVersion,registration,revokedAt,dueAt,attempts FROM naccount_logout LIMIT 0')
         query(settings, 'SELECT securityVersion,browserSessionId FROM naccount_link_request LIMIT 0')
-        for kind, names in [('index', SECURITY_INDEXES), ('trigger', SECURITY_TRIGGERS)]:
+    if API_KEY_MIGRATION in applied:
+        query(settings, 'SELECT id,userId,securityVersion,name,kind,grants,secretHash,suffix,generation,status,'
+                        'createdAt,expiresAt,lastUsedAt,lastClientId FROM naccount_api_key LIMIT 0')
+        query(settings, 'SELECT id,userId,guard,intent,proofs,expiresAt,attempts FROM naccount_api_key_proof LIMIT 0')
+        query(settings, 'SELECT codeHash,keyId,generation,clientId,redirectUri,challenge,expiresAt FROM naccount_api_key_code LIMIT 0')
+        query(settings, 'SELECT id,userId,keyId,action,clientId,createdAt FROM naccount_api_key_event LIMIT 0')
+    for migration, label, indexes, triggers in (
+        (ACCOUNT_SECURITY_MIGRATION, 'account security', SECURITY_INDEXES, SECURITY_TRIGGERS),
+        (API_KEY_MIGRATION, 'API key', API_KEY_INDEXES, API_KEY_TRIGGERS),
+    ):
+        if migration not in applied:
+            continue
+        for kind, names in [('index', indexes), ('trigger', triggers)]:
             found = query(settings, 'SELECT name FROM sqlite_master WHERE type=? AND name IN ('
                           + ','.join('?' for _ in names) + ')', [kind, *names])
-            require({row['name'] for row in found} == set(names), 'Missing account security ' + kind)
+            require({row['name'] for row in found} == set(names), f'Missing {label} {kind}')
     return applied
 
 
 TRANSIENT_TABLES = {
+    'naccount_api_key_code',
+    'naccount_api_key_proof',
     'naccount_security_limit',
     'naccount_otp_use',
     'naccount_security_request',
@@ -296,7 +315,8 @@ def prove_rows(settings, witness, *, exact=False):
 
 def clear_preview_browser_sessions(settings):
     # Only called on the copied database, never against the source configuration.
-    for table in ('naccount_logout', 'naccount_step_up', 'naccount_link_request', 'naccount_user_app_binding'):
+    for table in ('naccount_api_key_code', 'naccount_api_key_proof', 'naccount_api_key', 'naccount_api_key_event',
+                  'naccount_logout', 'naccount_step_up', 'naccount_link_request', 'naccount_user_app_binding'):
         if query(settings, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", [table]):
             query(settings, 'DELETE FROM ' + sql_name(table))
             require(not query(settings, 'SELECT 1 FROM ' + sql_name(table) + ' LIMIT 1'), 'Preview retained authentication state')

@@ -153,6 +153,37 @@ class LifecycleTests(unittest.TestCase):
                 self.assertFalse(query(self.settings, 'SELECT * FROM ' + table))
             self.assertEqual(query(self.settings, 'SELECT kind FROM naccount_activity'), [{'kind': 'login'}])
 
+    def test_api_key_witness_and_isolation(self):
+        path = self.directory / 'keys.sql'
+        tables = ('naccount_api_key', 'naccount_api_key_event', 'naccount_api_key_code', 'naccount_api_key_proof')
+        sql = ''.join(f'CREATE TABLE {t}(id TEXT); INSERT INTO {t} VALUES(1);' for t in tables)
+        path.write_text(sql, encoding='utf-8')
+        witness = life.snapshot_witness(path)
+        self.assertEqual(set(witness), set(tables[:2]))
+        with sqlite3.connect(':memory:') as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(sql)
+            def query(_settings, statement, params=None):
+                return [dict(row) for row in db.execute(statement, params or [])]
+            with patch.object(life, 'query', side_effect=query):
+                life.prove_rows(self.settings, witness)
+                life.clear_preview_browser_sessions(self.settings)
+                for table in tables:
+                    self.assertFalse(query(self.settings, 'SELECT * FROM ' + table))
+                with self.assertRaisesRegex(StackError, 'changed or lost'):
+                    life.prove_rows(self.settings, witness)
+
+    def test_api_key_migration_requires_revocation_triggers(self):
+        names = [life.API_KEY_MIGRATION]
+        def query(_settings, statement, params=None):
+            if 'd1_migrations' in statement:
+                return [{'name': names[0]}]
+            if 'sqlite_master' in statement:
+                return [{'name': n} for n in params[1:] if n != 'naccount_key_unbound']
+            self.assertIn('LIMIT 0', statement)
+        with patch.object(life, 'query', side_effect=query), self.assertRaisesRegex(StackError, 'API key trigger'):
+            life.check_migrations(self.settings, names, complete=True)
+
     def test_migration_manifest_requires_contiguous_unique_file_numbers(self):
         folder = self.directory / 'source/server/migrations/sqlite'
         folder.mkdir(parents=True)
@@ -171,8 +202,13 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(StackError, 'missing the account security migration'):
             life.release_migrations(self.directory)
         (folder / '0055_naccount_account_security.sql').touch()
+        with self.assertRaisesRegex(StackError, 'missing the API key migration'):
+            life.release_migrations(self.directory)
+        extra = ['0056_fixture.sql', '0057_fixture.sql', life.API_KEY_MIGRATION]
+        for name in extra:
+            (folder / name).touch()
         self.assertEqual(life.release_migrations(self.directory),
-                         [*previous, life.BROWSER_SESSION_MIGRATION, life.ACCOUNT_SECURITY_MIGRATION])
+                         [*previous, life.BROWSER_SESSION_MIGRATION, life.ACCOUNT_SECURITY_MIGRATION, *extra])
         (folder / '0002_duplicate.sql').touch()
         with self.assertRaises(StackError):
             life.release_migrations(self.directory)
