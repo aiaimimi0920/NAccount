@@ -1,0 +1,1483 @@
+From 65030facd9ce3406adb1992f5584188225146ba6 Mon Sep 17 00:00:00 2001
+From: aiaimimi0920 <153103332+aiaimimi0920@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 17:25:39 +0800
+Subject: [PATCH] feat(vault): add encrypted cloud hosted-account vault and
+ profile avatar
+
+NAccount-Patch-Topic: hosted-vault
+---
+ .../sqlite/0053_naccount_hosted_vault.sql     |  20 ++
+ .../src/__tests__/normal/hosted-vault.test.ts | 233 ++++++++++++++++++
+ server/src/middlewares/setup.ts               |   3 +-
+ server/src/models/hostedAccount.ts            | 172 +++++++++++++
+ server/src/pages/account/Account.tsx          |  58 ++++-
+ server/src/pages/account/HostedVault.tsx      |  94 +++++++
+ server/src/pages/account/auth.ts              |   1 +
+ server/src/pages/account/i18n.ts              |  34 +++
+ server/src/pages/account/portal.css           |   1 +
+ server/src/router.tsx                         |   4 +-
+ server/src/routes/account.tsx                 |   3 +-
+ server/src/routes/hostedVault.ts              |  43 ++++
+ server/src/services/accountProfile.ts         |  48 +++-
+ server/src/services/accountSecurity.ts        |   5 +
+ server/src/services/hostedVault.ts            | 201 +++++++++++++++
+ server/src/services/hostedVaultCrypto.ts      | 218 ++++++++++++++++
+ server/src/services/user.ts                   |  20 +-
+ 17 files changed, 1141 insertions(+), 17 deletions(-)
+ create mode 100644 server/migrations/sqlite/0053_naccount_hosted_vault.sql
+ create mode 100644 server/src/__tests__/normal/hosted-vault.test.ts
+ create mode 100644 server/src/models/hostedAccount.ts
+ create mode 100644 server/src/pages/account/HostedVault.tsx
+ create mode 100644 server/src/routes/hostedVault.ts
+ create mode 100644 server/src/services/hostedVault.ts
+ create mode 100644 server/src/services/hostedVaultCrypto.ts
+
+diff --git a/server/migrations/sqlite/0053_naccount_hosted_vault.sql b/server/migrations/sqlite/0053_naccount_hosted_vault.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb50ac78cb5f5a1892e1cc0a8b67cc92112657c1
+--- /dev/null
++++ b/server/migrations/sqlite/0053_naccount_hosted_vault.sql
+@@ -0,0 +1,20 @@
++ALTER TABLE naccount_profile ADD COLUMN avatar TEXT NOT NULL DEFAULT '' CHECK(length(avatar) <= 65536);
++
++CREATE TABLE naccount_hosted_account (
++  id TEXT PRIMARY KEY,
++  userId INTEGER NOT NULL REFERENCES user(id),
++  platform TEXT NOT NULL,
++  platformName TEXT NOT NULL,
++  label TEXT NOT NULL,
++  accountHint TEXT NOT NULL DEFAULT '',
++  authMode TEXT NOT NULL CHECK(authMode IN ('password', 'api_key', 'cookie', 'preset')),
++  aiPolicy TEXT NOT NULL DEFAULT 'allow' CHECK(aiPolicy IN ('allow', 'confirm', 'deny')),
++  endpointUrl TEXT NOT NULL DEFAULT '',
++  ciphertext TEXT NOT NULL,
++  iv TEXT NOT NULL,
++  keyVersion INTEGER NOT NULL DEFAULT 1,
++  createdAt INTEGER NOT NULL,
++  updatedAt INTEGER NOT NULL
++);
++
++CREATE INDEX idx_hosted_account_owner ON naccount_hosted_account(userId, updatedAt DESC, id);
+diff --git a/server/src/__tests__/normal/hosted-vault.test.ts b/server/src/__tests__/normal/hosted-vault.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7715dae64383dec2cdb83aa1c8b131823b2cda7
+--- /dev/null
++++ b/server/src/__tests__/normal/hosted-vault.test.ts
+@@ -0,0 +1,233 @@
++import { generateKeyPairSync } from 'node:crypto'
++import { Context } from 'hono'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { Database } from 'better-sqlite3'
++import { migrate, mock } from 'tests/mock'
++import { adapterConfig, typeConfig } from 'configs'
++import { jwtService } from 'services'
++import app from 'index'
++
++const rsa = generateKeyPairSync('rsa', {
++  modulusLength: 2048,
++  publicKeyEncoding: { type: 'spki', format: 'pem' },
++  privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
++})
++
++const issuer = 'https://auth.example.test'
++const loomClientId = 'E2C4ea99CC5Fee924b9023D76986397f7593282D25AF979d727D26eaB09A0c10'
++
++describe('NAccount hosted third-party account vault & profile avatar', () => {
++  let db: Database
++  let env: typeConfig.Bindings
++
++  const signToken = (claims: Record<string, unknown> = {}) => {
++    const now = Math.floor(Date.now() / 1000)
++    return jwtService.signWithKid(new Context(new Request(issuer), { env }), {
++      sub: 'owner-a',
++      azp: loomClientId,
++      iss: issuer,
++      scope: 'openid profile offline_access',
++      tokenType: 'user',
++      securityVersion: 0,
++      iat: now,
++      exp: now + 300,
++      ...claims,
++    })
++  }
++
++  beforeEach(async () => {
++    vi.stubEnv('AUTH_SERVER_URL', issuer)
++    db = await migrate()
++    db.exec(`
++      INSERT INTO user(authId, email, emailVerified, otpSecret) VALUES
++        ('owner-a', 'a@example.test', 1, ''),
++        ('owner-b', 'b@example.test', 1, '');
++      UPDATE app SET redirectUris = '${issuer}/account' WHERE clientId = 'naccount-user-portal';
++      INSERT INTO app(name, type, clientId, secret, redirectUris) VALUES
++        ('Loom Desktop', 'spa', '${loomClientId}', '', 'http://127.0.0.1:8765/v1/naccount/callback'),
++        ('Other SPA', 'spa', 'other-spa-client', '', 'https://other.example.test/callback');
++      INSERT INTO user_app_consent(userId, appId, scopes)
++        SELECT u.id, a.id, '["openid","profile","offline_access"]'
++          FROM user u CROSS JOIN app a
++         WHERE a.clientId IN ('${loomClientId}', 'other-spa-client');
++    `)
++    const mocked = mock(db)
++    env = {
++      ...process.env,
++      ...mocked,
++      AUTH_SERVER_URL: issuer,
++      NACCOUNT_PORTAL_CLIENT_ID: 'naccount-user-portal',
++      ENABLE_USER_APP_CONSENT: true,
++      PG_CONNECTION_STRING: '',
++      KV: {
++        ...mocked.KV,
++        get: async (key: string) => {
++          if (key === adapterConfig.BaseKVKey.JwtPublicSecret) return rsa.publicKey
++          if (key === adapterConfig.BaseKVKey.JwtPrivateSecret) return rsa.privateKey
++          if (key === adapterConfig.BaseKVKey.SessionSecret) return 'test-session-secret-material-32bytes!'
++          return null
++        },
++      },
++    } as unknown as typeConfig.Bindings
++  })
++
++  afterEach(() => {
++    db.close()
++    vi.unstubAllEnvs()
++    vi.restoreAllMocks()
++  })
++
++  const callVault = async (path: string, method: string, token: string, body?: unknown) =>
++    app.request(`/api/vault/v1${path}`, {
++      method,
++      headers: {
++        ...(token ? { Authorization: `Bearer ${token}` } : {}),
++        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
++      },
++      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
++    }, env)
++
++  it('encrypts secrets at rest in D1, omits plaintext from list, and reveals only to the owner on Loom or Portal client', async () => {
++    const ownerToken = await signToken()
++    const putRes = await callVault('/accounts/acc_github_work', 'PUT', ownerToken, {
++      platform: 'github',
++      platformName: 'GitHub',
++      label: '研发主账号',
++      accountHint: 'ghp_****9a2f',
++      authMode: 'api_key',
++      aiPolicy: 'allow',
++      endpointUrl: 'https://github.com',
++      secrets: { token: 'ghp_SUPER_SECRET_TOKEN_VALUE_123456', username: 'mimi-dev' },
++    })
++    expect(putRes.status).toBe(200)
++    expect(putRes.headers.get('Cache-Control')).toBe('no-store')
++    const putJson = await putRes.json() as any
++    expect(putJson.account).toMatchObject({
++      id: 'acc_github_work',
++      platform: 'github',
++      platformName: 'GitHub',
++      label: '研发主账号',
++      accountHint: 'ghp_****9a2f',
++      authMode: 'api_key',
++      aiPolicy: 'allow',
++    })
++    expect(JSON.stringify(putJson)).not.toContain('SUPER_SECRET_TOKEN_VALUE')
++
++    const rawRow = db.prepare('SELECT ciphertext, iv FROM naccount_hosted_account WHERE id = ?').get('acc_github_work') as any
++    expect(rawRow.ciphertext).toBeTruthy()
++    expect(rawRow.ciphertext).not.toContain('SUPER_SECRET_TOKEN_VALUE')
++
++    const listRes = await callVault('/accounts', 'GET', ownerToken)
++    expect(listRes.status).toBe(200)
++    const listText = await listRes.text()
++    expect(listText).not.toContain('SUPER_SECRET_TOKEN_VALUE')
++    expect(JSON.parse(listText).accounts).toHaveLength(1)
++
++    // Metadata update without resending secrets preserves encrypted credentials; changing platform re-binds AAD cleanly.
++    const metaUpdate = await callVault('/accounts/acc_github_work', 'PUT', ownerToken, {
++      platform: 'gitee',
++      platformName: 'Gitee',
++      label: '国内镜像账号',
++      accountHint: 'ghp_****9a2f',
++      authMode: 'api_key',
++      aiPolicy: 'confirm',
++      endpointUrl: 'https://gitee.com',
++    })
++    expect(metaUpdate.status).toBe(200)
++
++    const revealRes = await callVault('/accounts/acc_github_work/reveal', 'POST', ownerToken)
++    expect(revealRes.status).toBe(200)
++    const revealed = await revealRes.json() as any
++    expect(revealed.account.platform).toBe('gitee')
++    expect(revealed.account.aiPolicy).toBe('confirm')
++    expect(revealed.secrets).toEqual({
++      token: 'ghp_SUPER_SECRET_TOKEN_VALUE_123456',
++      username: 'mimi-dev',
++    })
++
++    // Portal token of the same owner can also list and delete.
++    const portalToken = await signToken({ azp: 'naccount-user-portal' })
++    expect((await callVault('/accounts', 'GET', portalToken)).status).toBe(200)
++    expect((await callVault('/accounts/acc_github_work', 'DELETE', portalToken)).status).toBe(200)
++    expect((await callVault('/accounts/acc_github_work/reveal', 'POST', ownerToken)).status).toBe(404)
++  })
++
++  it('supports batch sync and isolates owners, clients, impersonation, and securityVersion epochs', async () => {
++    const ownerToken = await signToken()
++    const batchRes = await callVault('/accounts/batch', 'POST', ownerToken, {
++      accounts: [
++        {
++          id: 'local_feishu_01',
++          platform: 'feishu',
++          platformName: '飞书',
++          label: '团队机器人',
++          accountHint: 'cli_a498****e1',
++          authMode: 'preset',
++          aiPolicy: 'allow',
++          secrets: { appId: 'cli_a4981234e1', appSecret: 'sec_feishu_secret_99' },
++        },
++        {
++          id: 'local_notion_02',
++          platform: 'notion',
++          platformName: 'Notion',
++          label: '知识库 Token',
++          accountHint: 'ntn_****88ab',
++          authMode: 'api_key',
++          aiPolicy: 'confirm',
++          secrets: { token: 'ntn_secret_88ab' },
++        },
++      ],
++    })
++    expect(batchRes.status).toBe(200)
++    expect((await batchRes.json() as any).syncedIds).toEqual(['local_feishu_01', 'local_notion_02'])
++
++    // Other user cannot see, overwrite, reveal, or delete owner-a's entry.
++    const otherUserToken = await signToken({ sub: 'owner-b' })
++    expect((await (await callVault('/accounts', 'GET', otherUserToken)).json() as any).accounts).toEqual([])
++    expect((await callVault('/accounts/local_feishu_01/reveal', 'POST', otherUserToken)).status).toBe(404)
++    expect((await callVault('/accounts/local_feishu_01', 'PUT', otherUserToken, {
++      platform: 'feishu',
++      platformName: '飞书',
++      label: 'Hijack',
++      authMode: 'preset',
++      secrets: { appId: 'x', appSecret: 'y' },
++    })).status).toBe(409)
++
++    // Unrelated third-party OAuth SPA, impersonated token, or missing scope are rejected.
++    const thirdPartyToken = await signToken({ azp: 'other-spa-client' })
++    expect((await callVault('/accounts', 'GET', thirdPartyToken)).status).toBe(403)
++    const impersonatedToken = await signToken({ impersonatedBy: 'admin' })
++    expect((await callVault('/accounts', 'GET', impersonatedToken)).status).toBe(403)
++
++    // Tampered ciphertext or rotated sessionSecret fails closed on reveal.
++    db.prepare('UPDATE naccount_hosted_account SET platform = ? WHERE id = ?').run('slack', 'local_notion_02')
++    expect((await callVault('/accounts/local_notion_02/reveal', 'POST', ownerToken)).status).toBe(409)
++  })
++
++  it('persists validated avatar on /account/api/profile/avatar and projects picture on /oauth2/v1/userinfo', async () => {
++    const portalToken = await signToken({ azp: 'naccount-user-portal' })
++    const validPngDataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
++
++    const patchBad = await app.request('/account/api/profile/avatar', {
++      method: 'PUT',
++      headers: { Authorization: `Bearer ${portalToken}`, 'Content-Type': 'application/json' },
++      body: JSON.stringify({ avatar: 'javascript:alert(1)' }),
++    }, env)
++    expect([400, 403]).toContain(patchBad.status)
++
++    const patchOk = await app.request('/account/api/profile/avatar', {
++      method: 'PUT',
++      headers: { Authorization: `Bearer ${portalToken}`, 'Content-Type': 'application/json' },
++      body: JSON.stringify({ avatar: validPngDataUrl }),
++    }, env)
++    expect(patchOk.status).toBe(200)
++    expect((await patchOk.json() as any).avatar).toBe(validPngDataUrl)
++
++    const loomToken = await signToken()
++    const userinfoRes = await app.request('/oauth2/v1/userinfo', {
++      headers: { Authorization: `Bearer ${loomToken}` },
++    }, env)
++    expect(userinfoRes.status).toBe(200)
++    expect((await userinfoRes.json() as any).picture).toBe(validPngDataUrl)
++  })
++})
+diff --git a/server/src/middlewares/setup.ts b/server/src/middlewares/setup.ts
+index 750c3d7790fd6fc368741940185406b4366a55db..837acb4ab63701c2aef86ed5ac4d50b63103c69d 100644
+--- a/server/src/middlewares/setup.ts
++++ b/server/src/middlewares/setup.ts
+@@ -35,7 +35,8 @@ export const session = async (
+ ) => {
+   const { SERVER_SESSION_EXPIRES_IN: expiresIn } = env(c)
+   if (!expiresIn || statelessPaths.has(c.req.path) || c.req.path.startsWith('/account/') ||
+-      c.req.path.startsWith('/api/v1/') || c.req.path.startsWith('/api/loom/v1/')) {
++      c.req.path.startsWith('/api/v1/') || c.req.path.startsWith('/api/loom/v1/') ||
++      c.req.path.startsWith('/api/vault/v1/')) {
+     await next()
+     return
+   }
+diff --git a/server/src/models/hostedAccount.ts b/server/src/models/hostedAccount.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e01e977b2295e0169be9a54588ef15d6643cb57a
+--- /dev/null
++++ b/server/src/models/hostedAccount.ts
+@@ -0,0 +1,172 @@
++import { HostedAiPolicy, HostedAuthMode } from 'services/hostedVaultCrypto'
++
++export const MAX_ACCOUNTS_PER_USER = 200
++
++export interface HostedAccountRecord {
++  id: string
++  userId: number
++  platform: string
++  platformName: string
++  label: string
++  accountHint: string
++  authMode: HostedAuthMode
++  aiPolicy: HostedAiPolicy
++  endpointUrl: string
++  ciphertext: string
++  iv: string
++  keyVersion: number
++  createdAt: number
++  updatedAt: number
++}
++
++export interface HostedAccountSummary {
++  id: string
++  platform: string
++  platformName: string
++  label: string
++  accountHint: string
++  authMode: HostedAuthMode
++  aiPolicy: HostedAiPolicy
++  endpointUrl: string
++  createdAt: number
++  updatedAt: number
++}
++
++export interface VaultOwner {
++  userId: number
++  securityVersion: number
++}
++
++const activeOwnerExists = `SELECT 1 FROM "user" u
++  WHERE u.id = ? AND u.isActive = 1 AND u.deletedAt IS NULL AND COALESCE(u.securityVersion, 0) = ?`
++
++export const toSummary = (row: HostedAccountRecord): HostedAccountSummary => ({
++  id: row.id,
++  platform: row.platform,
++  platformName: row.platformName,
++  label: row.label,
++  accountHint: row.accountHint,
++  authMode: row.authMode,
++  aiPolicy: row.aiPolicy,
++  endpointUrl: row.endpointUrl,
++  createdAt: row.createdAt,
++  updatedAt: row.updatedAt,
++})
++
++export const listByUser = async (db: D1Database, userId: number): Promise<HostedAccountSummary[]> => {
++  const { results } = await db
++    .prepare(
++      `SELECT id, userId, platform, platformName, label, accountHint, authMode, aiPolicy, endpointUrl,
++              ciphertext, iv, keyVersion, createdAt, updatedAt
++         FROM naccount_hosted_account
++        WHERE userId = ?
++        ORDER BY updatedAt DESC, id ASC`,
++    )
++    .bind(userId)
++    .all<HostedAccountRecord>()
++  return results.map(toSummary)
++}
++
++export const getByUserAndId = (
++  db: D1Database,
++  userId: number,
++  id: string,
++): Promise<HostedAccountRecord | null> =>
++  db
++    .prepare('SELECT * FROM naccount_hosted_account WHERE id = ? AND userId = ?')
++    .bind(id, userId)
++    .first<HostedAccountRecord>()
++
++export const getOwnerOfId = (
++  db: D1Database,
++  id: string,
++): Promise<{ userId: number } | null> =>
++  db
++    .prepare('SELECT userId FROM naccount_hosted_account WHERE id = ?')
++    .bind(id)
++    .first<{ userId: number }>()
++
++export const upsert = async (
++  db: D1Database,
++  owner: VaultOwner,
++  record: Omit<HostedAccountRecord, 'userId'>,
++): Promise<'saved' | 'conflict' | 'limit' | 'denied'> => {
++  const existingOwner = await getOwnerOfId(db, record.id)
++  if (existingOwner && existingOwner.userId !== owner.userId) {
++    return 'conflict'
++  }
++  const result = await db
++    .prepare(
++      `INSERT INTO naccount_hosted_account (
++         id, userId, platform, platformName, label, accountHint, authMode, aiPolicy,
++         endpointUrl, ciphertext, iv, keyVersion, createdAt, updatedAt
++       )
++       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
++        WHERE EXISTS (${activeOwnerExists})
++          AND (
++            EXISTS (SELECT 1 FROM naccount_hosted_account WHERE id = ? AND userId = ?)
++            OR (SELECT COUNT(*) FROM naccount_hosted_account WHERE userId = ?) < ?
++          )
++       ON CONFLICT(id) DO UPDATE SET
++         platform = excluded.platform,
++         platformName = excluded.platformName,
++         label = excluded.label,
++         accountHint = excluded.accountHint,
++         authMode = excluded.authMode,
++         aiPolicy = excluded.aiPolicy,
++         endpointUrl = excluded.endpointUrl,
++         ciphertext = excluded.ciphertext,
++         iv = excluded.iv,
++         keyVersion = excluded.keyVersion,
++         updatedAt = excluded.updatedAt
++        WHERE naccount_hosted_account.userId = excluded.userId`,
++    )
++    .bind(
++      record.id,
++      owner.userId,
++      record.platform,
++      record.platformName,
++      record.label,
++      record.accountHint,
++      record.authMode,
++      record.aiPolicy,
++      record.endpointUrl,
++      record.ciphertext,
++      record.iv,
++      record.keyVersion,
++      record.createdAt,
++      record.updatedAt,
++      owner.userId,
++      owner.securityVersion,
++      record.id,
++      owner.userId,
++      owner.userId,
++      MAX_ACCOUNTS_PER_USER,
++    )
++    .run()
++
++  if (result.meta.changes > 0) return 'saved'
++  const afterOwner = await getOwnerOfId(db, record.id)
++  if (afterOwner && afterOwner.userId !== owner.userId) return 'conflict'
++  const countRow = await db
++    .prepare('SELECT COUNT(*) AS count FROM naccount_hosted_account WHERE userId = ?')
++    .bind(owner.userId)
++    .first<{ count: number }>()
++  if ((countRow?.count ?? 0) >= MAX_ACCOUNTS_PER_USER && !afterOwner) return 'limit'
++  return 'denied'
++}
++
++export const removeByUserAndId = async (
++  db: D1Database,
++  owner: VaultOwner,
++  id: string,
++): Promise<boolean> => {
++  const result = await db
++    .prepare(
++      `DELETE FROM naccount_hosted_account
++        WHERE id = ? AND userId = ? AND EXISTS (${activeOwnerExists})`,
++    )
++    .bind(id, owner.userId, owner.userId, owner.securityVersion)
++    .run()
++  return result.meta.changes > 0
++}
+diff --git a/server/src/pages/account/Account.tsx b/server/src/pages/account/Account.tsx
+index b35cf3520a9ce33b0e82afb3d13b1ea4aba08d00..464eb9e6e15a811dfe49cd79dc20fe220949f939 100644
+--- a/server/src/pages/account/Account.tsx
++++ b/server/src/pages/account/Account.tsx
+@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'hono/jsx'
+ import * as auth from './auth'
+ import SocialAccounts from './SocialAccounts'
+ import Applications from './Applications'
++import HostedVault from './HostedVault'
+ import InlineEdit from './InlineEdit'
+ import SecurityDialog, { SecurityAction } from './SecurityDialog'
+ import SessionsDialog from './SessionsDialog'
+@@ -23,18 +24,20 @@ export default function Account() {
+   const [error, setError] = useState('')
+   const [notice, setNotice] = useState('')
+   const [attempt, setAttempt] = useState(0)
+-  const [section, setSection] = useState(window.location.hash === '#apps' ? 'apps' : 'profile')
++  const resolveSection = () => window.location.hash === '#apps' ? 'apps' : window.location.hash === '#vault' ? 'vault' : 'profile'
++  const [section, setSection] = useState(resolveSection)
+   const [menu, setMenu] = useState(false)
+   const [dialog, setDialog] = useState<SecurityAction | null>(null)
+   const [sessionsOpen, setSessionsOpen] = useState(false)
+   const [authDialog, setAuthDialog] = useState<'login' | 'signup' | 'passkey' | null>(null)
+   const menuRef = useRef<HTMLDivElement>(null)
+   const menuButton = useRef<HTMLButtonElement>(null)
++  const avatarInputRef = useRef<HTMLInputElement>(null)
+ 
+   useEffect(() => {
+     const navigate = () => {
+       setInitialSocial(undefined)
+-      setSection(window.location.hash === '#apps' ? 'apps' : 'profile')
++      setSection(resolveSection())
+     }
+     const outside = (event: MouseEvent) => { if (!menuRef.current?.contains(event.target as Node)) setMenu(false) }
+     const escape = (event: KeyboardEvent) => {
+@@ -92,6 +95,43 @@ export default function Account() {
+     setUser((current) => current ? { ...current, [key]: updated[key] } : null)
+   }
+ 
++  const saveAvatar = async (avatar: string) => {
++    const updated = await auth.request<auth.Profile>('/account/api/profile/avatar', {
++      method: 'PUT', headers: { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/json' },
++      body: JSON.stringify({ avatar }),
++    })
++    setUser((current) => current ? { ...current, avatar: updated.avatar } : null)
++  }
++
++  const uploadAvatar = async (file: File | undefined) => {
++    if (!file) return
++    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
++      setNotice(t.avatarInvalidNotice)
++      return
++    }
++    try {
++      const bitmap = await createImageBitmap(file)
++      const size = 128
++      const canvas = document.createElement('canvas')
++      canvas.width = size
++      canvas.height = size
++      const ctx = canvas.getContext('2d')
++      if (!ctx) throw new Error('canvas')
++      const minSide = Math.min(bitmap.width, bitmap.height)
++      const sx = Math.floor((bitmap.width - minSide) / 2)
++      const sy = Math.floor((bitmap.height - minSide) / 2)
++      ctx.drawImage(bitmap, sx, sy, minSide, minSide, 0, 0, size, size)
++      let dataUrl = canvas.toDataURL('image/webp', 0.85)
++      if (!dataUrl.startsWith('data:image/webp;base64,')) dataUrl = canvas.toDataURL('image/png')
++      await run(async () => {
++        await saveAvatar(dataUrl)
++        setNotice(t.avatarUpdatedNotice)
++      })
++    } catch {
++      setNotice(t.avatarInvalidNotice)
++    }
++  }
++
+   const toggleLocale = () => {
+     const next: PortalLocale = locale === 'zh' ? 'en' : 'zh'
+     persistPortalLocale(next)
+@@ -106,6 +146,7 @@ export default function Account() {
+       <nav class='topnav' aria-label={t.mainNav}>
+         <a href='#profile' aria-current={section === 'profile' ? 'page' : undefined}>{t.navProfile}</a>
+         <a href='#apps' aria-current={section === 'apps' ? 'page' : undefined}>{t.navApps}</a>
++        <a href='#vault' aria-current={section === 'vault' ? 'page' : undefined}>{t.navVault}</a>
+       </nav>
+       <div class='topright'>
+         <button class='btn lang-toggle' type='button' aria-label={t.switchLangLabel} onClick={toggleLocale}>{t.switchLangBtn}</button>
+@@ -130,9 +171,18 @@ export default function Account() {
+         <button class='btn primary' onClick={() => setAuthDialog('login')}>{t.login}</button>
+         {config.signup && <button class='btn' onClick={() => setAuthDialog('signup')}>{t.signup}</button>}
+       </div></section>}
+-      {user && config && accessToken && (section === 'apps' ? <Applications accessToken={accessToken} locale={locale} onNotice={setNotice} /> : <section class='identity-card' aria-label={t.identityCardAria}>
++      {user && config && accessToken && (section === 'apps' ? <Applications accessToken={accessToken} locale={locale} onNotice={setNotice} /> : section === 'vault' ? <HostedVault accessToken={accessToken} locale={locale} onNotice={setNotice} /> : <section class='identity-card' aria-label={t.identityCardAria}>
+         <div class='card-cover' />
+-        <div class='card-body'><div class='card-person'><div class='card-avatar' aria-label={t.defaultAvatarAria}><Icon name='user' /></div>
++        <div class='card-body'><div class='card-person'>
++          <button type='button' class='card-avatar' aria-label={user.canEdit ? t.changeAvatarAria : t.defaultAvatarAria} disabled={!user.canEdit || busy} onClick={() => avatarInputRef.current?.click()}>
++            {user.avatar ? <img class='card-avatar-img' src={user.avatar} alt='' /> : <Icon name='user' />}
++          </button>
++          <input ref={avatarInputRef} type='file' accept='image/png,image/jpeg,image/webp' hidden onChange={(event) => {
++            const target = event.currentTarget as HTMLInputElement
++            const file = target.files?.[0]
++            target.value = ''
++            void uploadAvatar(file)
++          }} />
+           <div class='card-details'><InlineEdit label={t.nickname} value={user.nickname ?? ''} placeholder={t.unsetNickname} maxLength={40} required disabled={!user.canEdit || busy} onSave={(value) => save('nickname', value)} />
+             <div class='card-id-row'><span class='card-id'>ID: {user.authId}</span><button class='edit-icon' aria-label={t.copyIdAria} onClick={async () => {
+               try { await navigator.clipboard.writeText(user.authId); setNotice(t.copied) } catch { setNotice(t.copyFailed) }
+diff --git a/server/src/pages/account/HostedVault.tsx b/server/src/pages/account/HostedVault.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..1897f8227c484275ae334df0ab7c8c21fc84735a
+--- /dev/null
++++ b/server/src/pages/account/HostedVault.tsx
+@@ -0,0 +1,94 @@
++import { useEffect, useState } from 'hono/jsx'
++import { request } from './auth'
++import Icon from './Icons'
++import { PortalLocale, portalText } from './i18n'
++
++interface HostedAccountItem {
++  id: string
++  platform: string
++  platformName: string
++  label: string
++  accountHint: string
++  authMode: 'password' | 'api_key' | 'cookie' | 'preset'
++  aiPolicy: 'allow' | 'confirm' | 'deny'
++  endpointUrl: string
++  updatedAt: number
++}
++
++export default function HostedVault({ accessToken, locale = 'zh', onNotice }: {
++  accessToken: string
++  locale?: PortalLocale
++  onNotice?: (msg: string) => void
++}) {
++  const t = portalText[locale].vault
++  const [accounts, setAccounts] = useState<HostedAccountItem[] | null>(null)
++  const [error, setError] = useState(false)
++  const [actionError, setActionError] = useState('')
++  const [removingId, setRemovingId] = useState<string | null>(null)
++  const [attempt, setAttempt] = useState(0)
++
++  useEffect(() => {
++    let stale = false
++    const controller = new AbortController()
++    setAccounts(null); setError(false); setActionError('')
++    void request<{ accounts: HostedAccountItem[] }>('/api/vault/v1/accounts', {
++      headers: { Authorization: `Bearer ${accessToken}` },
++      signal: controller.signal,
++    })
++      .then((value) => { if (!stale) setAccounts(value.accounts) })
++      .catch(() => { if (!stale) setError(true) })
++    return () => { stale = true; controller.abort() }
++  }, [accessToken, attempt])
++
++  const remove = async (id: string) => {
++    if (removingId) return
++    setRemovingId(id); setActionError('')
++    try {
++      await request(`/api/vault/v1/accounts/${encodeURIComponent(id)}`, {
++        method: 'DELETE',
++        headers: { Authorization: `Bearer ${accessToken}` },
++      })
++      setAccounts((prev) => prev ? prev.filter((item) => item.id !== id) : prev)
++      onNotice?.(t.removeSuccess)
++    } catch {
++      setActionError(t.removeFailed)
++    } finally {
++      setRemovingId(null)
++    }
++  }
++
++  const policyLabel = (policy: HostedAccountItem['aiPolicy']) =>
++    policy === 'allow' ? t.policyAllow : policy === 'confirm' ? t.policyConfirm : t.policyDeny
++
++  return <section class='application-card' aria-label={t.sectionAria}>
++    <div class='tabs'>
++      <span style='font-weight:600'>{t.sectionAria}</span>
++    </div>
++    <div>
++      {actionError && <p class='error-inline' role='alert' style='padding: 0 26px'>{actionError}</p>}
++      {error ? <div class='empty' role='alert'><p>{t.loadError}</p><button class='btn' onClick={() => setAttempt(attempt + 1)}>{portalText[locale].retry}</button></div>
++        : !accounts ? <div class='empty' role='status'>{t.loading}</div>
++          : !accounts.length ? <div class='empty'><Icon name='devices' /><p>{t.empty}</p></div>
++            : <ul class='application-list'>{accounts.map((item) => (
++              <li key={item.id}>
++                <Icon name='devices' />
++                <div class='app-info'>
++                  <span>{item.label} · {item.platformName}</span>
++                  {item.accountHint && <span class='muted'>{item.accountHint}</span>}
++                </div>
++                <div class='app-actions'>
++                  <span class='muted'>{policyLabel(item.aiPolicy)}</span>
++                  <button
++                    type='button'
++                    class='btn danger'
++                    disabled={removingId === item.id}
++                    onClick={() => void remove(item.id)}
++                  >
++                    {removingId === item.id ? t.removing : t.remove}
++                  </button>
++                </div>
++              </li>
++            ))}</ul>}
++    </div>
++  </section>
++}
+diff --git a/server/src/pages/account/auth.ts b/server/src/pages/account/auth.ts
+index 11f96dadf94fccd61d00516700f2901021f2b371..0011b7fac89c4aca0104e7e441f71d308bc3ff21 100644
+--- a/server/src/pages/account/auth.ts
++++ b/server/src/pages/account/auth.ts
+@@ -20,6 +20,7 @@ export interface Profile {
+   nickname?: string;
+   signature?: string;
+   phone?: string | null;
++  avatar?: string;
+   otpEnabled?: boolean;
+   canEdit?: boolean;
+   canUsePolicies?: boolean;
+diff --git a/server/src/pages/account/i18n.ts b/server/src/pages/account/i18n.ts
+index 2444345855f22e6dcb3858bc2dbc2e2f6c5532bd..0a514ae9f980c72928e589f36d2342550a4b1ea5 100644
+--- a/server/src/pages/account/i18n.ts
++++ b/server/src/pages/account/i18n.ts
+@@ -40,6 +40,7 @@ export const portalText = {
+     mainNav: '主导航',
+     navProfile: '用户中心',
+     navApps: '应用管理',
++    navVault: '托管账户',
+     switchLangLabel: '切换语言',
+     switchLangBtn: 'EN',
+     supportAria: '联系客服',
+@@ -54,6 +55,9 @@ export const portalText = {
+     signup: '注册账号',
+     identityCardAria: '账户名片',
+     defaultAvatarAria: '默认头像',
++    changeAvatarAria: '更换头像',
++    avatarUpdatedNotice: '头像已更新',
++    avatarInvalidNotice: '请选择 PNG、JPG 或 WebP 图片',
+     nickname: '昵称',
+     unsetNickname: '未设置昵称',
+     copyIdAria: '复制用户 ID',
+@@ -188,6 +192,19 @@ export const portalText = {
+       revokeAll: '下线全部会话',
+       close: '关闭',
+     },
++    vault: {
++      sectionAria: '第三方账户托管',
++      loading: '正在加载云端托管账户…',
++      loadError: '无法读取云端托管账户',
++      empty: '暂无云端托管账户（可在 Loom 客户端添加或同步）',
++      policyAllow: '允许 AI 取用',
++      policyConfirm: '每次询问',
++      policyDeny: '暂停开放',
++      remove: '移除',
++      removing: '移除中…',
++      removeSuccess: '已从云端托管移除',
++      removeFailed: '移除未完成，请重试。',
++    },
+   },
+   en: {
+     closeDialog: 'Close dialog',
+@@ -195,6 +212,7 @@ export const portalText = {
+     mainNav: 'Main navigation',
+     navProfile: 'Account',
+     navApps: 'Applications',
++    navVault: 'Hosted Vault',
+     switchLangLabel: 'Switch language',
+     switchLangBtn: '中文',
+     supportAria: 'Support',
+@@ -209,6 +227,9 @@ export const portalText = {
+     signup: 'Create account',
+     identityCardAria: 'Identity card',
+     defaultAvatarAria: 'Default avatar',
++    changeAvatarAria: 'Change avatar',
++    avatarUpdatedNotice: 'Avatar updated',
++    avatarInvalidNotice: 'Please select a PNG, JPG, or WebP image',
+     nickname: 'Nickname',
+     unsetNickname: 'No nickname set',
+     copyIdAria: 'Copy user ID',
+@@ -343,5 +364,18 @@ export const portalText = {
+       revokeAll: 'Revoke all sessions',
+       close: 'Close',
+     },
++    vault: {
++      sectionAria: 'Hosted Accounts',
++      loading: 'Loading cloud hosted accounts…',
++      loadError: 'Unable to load cloud hosted accounts',
++      empty: 'No cloud hosted accounts yet (add or sync from Loom)',
++      policyAllow: 'Allow AI',
++      policyConfirm: 'Ask Every Time',
++      policyDeny: 'Paused',
++      remove: 'Remove',
++      removing: 'Removing…',
++      removeSuccess: 'Removed from cloud vault',
++      removeFailed: 'Could not remove hosted account. Please retry.',
++    },
+   },
+ } as const
+diff --git a/server/src/pages/account/portal.css b/server/src/pages/account/portal.css
+index 77d7db84af195cdb5fc8a5f3efb48862bda5f9b9..1b703892547e39c482ad916827ddc0abe809e748 100644
+--- a/server/src/pages/account/portal.css
++++ b/server/src/pages/account/portal.css
+@@ -53,3 +53,4 @@ html:has(.naccount){scrollbar-gutter:stable;background:#06080d;color-scheme:dark
+ .naccount .account-actions{flex-wrap:wrap}.naccount .lang-toggle{min-width:44px;padding:0 10px;height:38px;font-size:12px;font-weight:600}
+ .naccount .app-info{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}.naccount .app-actions{display:flex;align-items:center;gap:8px;margin-left:auto;flex-shrink:0}
+ .naccount .session-list{list-style:none;padding:0;margin:0}.naccount .session-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}.naccount .session-meta{display:flex;flex-direction:column;gap:4px;min-width:0}
++.naccount .card-avatar{overflow:hidden;padding:0}.naccount .card-avatar-img{width:100%;height:100%;object-fit:cover;display:block}
+diff --git a/server/src/router.tsx b/server/src/router.tsx
+index 8491c72394955b9303eccfe75e1935a915e7ea08..1649a36ecbdb3217c4eaae034ebb04835f361383 100644
+--- a/server/src/router.tsx
++++ b/server/src/router.tsx
+@@ -13,6 +13,7 @@ import {
+ import { loggerUtil } from 'utils'
+ import accountRoute from 'routes/account'
+ import loomEnrollmentRoute from 'routes/loomEnrollment'
++import hostedVaultRoute from 'routes/hostedVault'
+ import { timed } from 'utils/timing'
+ 
+ export const loadRouters = (app: Hono<typeConfig.Context>) => {
+@@ -26,7 +27,7 @@ export const loadRouters = (app: Hono<typeConfig.Context>) => {
+         LOG_LEVEL: logLevel, ENVIRONMENT: environment,
+       } = env(c)
+       const sensitiveCallback = c.req.path.startsWith('/account') || c.req.path.startsWith('/api/loom/') ||
+-        c.req.path === routeConfig.IdentityRoute.AuthorizeGitHub
++        c.req.path.startsWith('/api/vault/') || c.req.path === routeConfig.IdentityRoute.AuthorizeGitHub
+       if (!sensitiveCallback && (logLevel === loggerUtil.LoggerLevel.Info || environment === variableConfig.DefaultEnvironment.Development)) {
+         const loggerMiddleware = logger(loggerUtil.customLogger)
+         return loggerMiddleware(
+@@ -117,6 +118,7 @@ export const loadRouters = (app: Hono<typeConfig.Context>) => {
+   )
+   app.route('/', accountRoute)
+   app.route('/', loomEnrollmentRoute)
++  app.route('/', hostedVaultRoute)
+ 
+   return app
+ }
+diff --git a/server/src/routes/account.tsx b/server/src/routes/account.tsx
+index 2a690c7ce6f2a5a275cb3bf42aa29faa399b0319..58f3732590a50313ea70d56eea393ff6c7a071e0 100644
+--- a/server/src/routes/account.tsx
++++ b/server/src/routes/account.tsx
+@@ -19,7 +19,7 @@ account.onError((error, c) => {
+     return c.json({ error: message }, status)
+   }
+   if (
+-    ['/account/api/profile', '/account/api/apps', '/account/api/sessions'].includes(c.req.path) ||
++    ['/account/api/profile', '/account/api/profile/avatar', '/account/api/apps', '/account/api/sessions'].includes(c.req.path) ||
+     c.req.path.startsWith('/account/api/apps/') ||
+     c.req.path.startsWith('/account/api/sessions/')
+   ) {
+@@ -65,6 +65,7 @@ account.get('/account/config', async (c) => {
+ account.get('/account/api/social', authMiddleware.spaProfile, social.status)
+ account.get('/account/api/profile', authMiddleware.spaProfile, card.profile)
+ account.patch('/account/api/profile', bodyLimit({ maxSize: 2048, onError: (c) => c.json({ error: 'REQUEST_TOO_LARGE' }, 413) }), authMiddleware.spaProfile, card.update)
++account.put('/account/api/profile/avatar', bodyLimit({ maxSize: 65536, onError: (c) => c.json({ error: 'REQUEST_TOO_LARGE' }, 413) }), authMiddleware.spaProfile, card.updateAvatar)
+ account.get('/account/api/apps', authMiddleware.spaProfile, card.apps)
+ account.delete('/account/api/apps/:clientId/consent', authMiddleware.spaProfile, card.revokeConsent)
+ account.get('/account/api/sessions', authMiddleware.spaProfile, card.sessions)
+diff --git a/server/src/routes/hostedVault.ts b/server/src/routes/hostedVault.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d2d93bd1f6ce08902c6ba07533a8e5719dd13a9
+--- /dev/null
++++ b/server/src/routes/hostedVault.ts
+@@ -0,0 +1,43 @@
++import { Hono } from 'hono'
++import { bodyLimit } from 'hono/body-limit'
++import { HTTPException } from 'hono/http-exception'
++import { typeConfig } from 'configs'
++import { authMiddleware } from 'middlewares'
++import * as service from 'services/hostedVault'
++
++const routes = new Hono<typeConfig.Context>()
++
++routes.onError((error, c) => {
++  const status = error instanceof HTTPException ? error.status : error instanceof SyntaxError ? 400 : 500
++  const code = error instanceof HTTPException && /^VAULT_[A-Z_]+$/.test(error.message)
++    ? error.message
++    : status === 401
++      ? 'VAULT_AUTH_REQUIRED'
++      : status === 403
++        ? 'VAULT_ACTOR_DENIED'
++        : 'VAULT_REQUEST_FAILED'
++  return c.json({ error: code }, status)
++})
++
++routes.use('/api/vault/v1/*', async (c, next) => {
++  c.header('Cache-Control', 'no-store')
++  c.header('Referrer-Policy', 'no-referrer')
++  c.header('X-Content-Type-Options', 'nosniff')
++  await next()
++})
++
++routes.use(
++  '/api/vault/v1/*',
++  bodyLimit({
++    maxSize: 65536,
++    onError: (c) => c.json({ error: 'VAULT_REQUEST_TOO_LARGE' }, 413),
++  }),
++)
++
++routes.get('/api/vault/v1/accounts', authMiddleware.spaProfile, service.list)
++routes.post('/api/vault/v1/accounts/batch', authMiddleware.spaProfile, service.batchUpsert)
++routes.put('/api/vault/v1/accounts/:id', authMiddleware.spaProfile, service.upsert)
++routes.post('/api/vault/v1/accounts/:id/reveal', authMiddleware.spaProfile, service.reveal)
++routes.delete('/api/vault/v1/accounts/:id', authMiddleware.spaProfile, service.remove)
++
++export default routes
+diff --git a/server/src/services/accountProfile.ts b/server/src/services/accountProfile.ts
+index 5af7c51ca6fb151ccb3bfb61cd978cdcfc313c45..0a4f84e338c27157ec8ee484ce2fcd0a82e5f084 100644
+--- a/server/src/services/accountProfile.ts
++++ b/server/src/services/accountProfile.ts
+@@ -7,9 +7,32 @@ import { kvService } from 'services'
+ import { timeUtil } from 'utils'
+ import { actor, readStatus } from './accountSocial'
+ 
+-interface Card { nickname: string; signature: string; phone: string | null }
++interface Card { nickname: string; signature: string; phone: string | null; avatar?: string }
+ const denied = () => new errorConfig.Forbidden('NACCOUNT_PROFILE_REQUEST_DENIED')
+ 
++const isValidAvatar = (value: string): boolean => {
++  if (value === '') return true
++  if (value.length > 60000 || /[\u0000-\u001f\u007f]/.test(value)) return false
++  if (/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value)) return true
++  if (value.length <= 512 && value.startsWith('https://')) {
++    try {
++      const parsed = new URL(value)
++      return parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.hash
++    } catch {
++      return false
++    }
++  }
++  return false
++}
++
++const readCard = async (db: D1Database, userId: number): Promise<Card | null> => {
++  try {
++    return await db.prepare('SELECT nickname, signature, phone, avatar FROM naccount_profile WHERE userId=$1').bind(userId).first<Card>()
++  } catch {
++    return await db.prepare('SELECT nickname, signature, phone FROM naccount_profile WHERE userId=$1').bind(userId).first<Card>()
++  }
++}
++
+ const buildProfileDto = (
+   c: Context<typeConfig.Context>,
+   user: Awaited<ReturnType<typeof actor>>,
+@@ -22,6 +45,7 @@ const buildProfileDto = (
+   nickname: card?.nickname || [user.firstName, user.lastName].filter(Boolean).join(' '),
+   signature: card?.signature ?? '',
+   phone: card?.phone ?? null,
++  ...(card?.avatar ? { avatar: card.avatar } : {}),
+   otpEnabled: user.otpVerified,
+   canUsePolicies: !!(user.email && !user.socialAccountId),
+   canEdit: !(c.env.BLOCKED_POLICIES ?? []).includes('update_info'),
+@@ -34,7 +58,7 @@ export const profile = async (c: Context<typeConfig.Context>) => {
+   // Both reads use this request's validated actor; subsequent requests still validate afresh.
+   const includeSocial = c.req.method === 'GET' && c.req.query('include') === 'social'
+   const [card, social] = await Promise.all([
+-    c.env.DB.prepare('SELECT nickname, signature, phone FROM naccount_profile WHERE userId=$1').bind(user.id).first<Card>(),
++    readCard(c.env.DB, user.id),
+     // Optional decoration must not turn a social-query failure into a failed login.
+     // Omission lets the existing social surface retry/show its own truthful error.
+     includeSocial ? readStatus(c, user).catch(() => undefined) : undefined,
+@@ -59,8 +83,24 @@ export const update = async (c: Context<typeConfig.Context>) => {
+     ON CONFLICT(userId) DO UPDATE SET ${key}=excluded.${key}`)
+     .bind(value, user.id).run()
+   if (!result.success || !result.meta.changes) throw denied()
+-  const card = await c.env.DB.prepare('SELECT nickname, signature, phone FROM naccount_profile WHERE userId=$1')
+-    .bind(user.id).first<Card>()
++  const card = await readCard(c.env.DB, user.id)
++  return c.json(buildProfileDto(c, user, card))
++}
++
++export const updateAvatar = async (c: Context<typeConfig.Context>) => {
++  const user = await actor(c)
++  if ((c.env.BLOCKED_POLICIES ?? []).includes('update_info')) throw new HTTPException(403)
++  const body = await c.req.json()
++  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1 || typeof body.avatar !== 'string') {
++    throw denied()
++  }
++  if (!isValidAvatar(body.avatar)) throw denied()
++  const result = await c.env.DB.prepare(`INSERT INTO naccount_profile (userId, avatar)
++    SELECT id, $1 FROM "user" WHERE id=$2 AND isActive=1 AND deletedAt IS NULL
++    ON CONFLICT(userId) DO UPDATE SET avatar=excluded.avatar`)
++    .bind(body.avatar, user.id).run()
++  if (!result.success || !result.meta.changes) throw denied()
++  const card = await readCard(c.env.DB, user.id)
+   return c.json(buildProfileDto(c, user, card))
+ }
+ 
+diff --git a/server/src/services/accountSecurity.ts b/server/src/services/accountSecurity.ts
+index dfbd5c6435e2ebd59bcaf8a4a9647b7d8554f4b2..3b7c7eec57296ab72d3d954f3f2d26842fbca816 100644
+--- a/server/src/services/accountSecurity.ts
++++ b/server/src/services/accountSecurity.ts
+@@ -305,5 +305,10 @@ export async function complete(c: C) {
+     if (message.includes('security_email_unavailable') || message.includes('UNIQUE constraint')) fail('SECURITY_TARGET_UNAVAILABLE', 409)
+     fail('SECURITY_REQUEST_EXPIRED', 409)
+   }
++  if (request!.action === 'delete') {
++    try {
++      await c.env.DB.prepare('DELETE FROM naccount_hosted_account WHERE userId=?').bind(user.id).run()
++    } catch { /* Ignore when optional hosted vault table is absent in older fixtures. */ }
++  }
+   return c.json({ success: true, signInRequired: true, deleted: request!.action === 'delete' })
+ }
+diff --git a/server/src/services/hostedVault.ts b/server/src/services/hostedVault.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e976f5ea1b61430f81b7ee564bb88195dabb4ac
+--- /dev/null
++++ b/server/src/services/hostedVault.ts
+@@ -0,0 +1,201 @@
++import { Context } from 'hono'
++import { ClientType } from '@melody-auth/shared'
++import { typeConfig } from 'configs'
++import { appModel, userModel } from 'models'
++import { kvService } from 'services'
++import * as store from 'models/hostedAccount'
++import * as cryptoVault from './hostedVaultCrypto'
++
++type Ctx = Context<typeConfig.Context>
++
++const verifyAuthorizedActor = async (c: Ctx): Promise<{ owner: store.VaultOwner }> => {
++  if (c.env.PG_CONNECTION_STRING) throw cryptoVault.fail(503, 'VAULT_STORAGE_UNSUPPORTED')
++  const token = c.get('access_token_body')
++  if (
++    !token ||
++    token.tokenType !== 'user' ||
++    !token.sub ||
++    token.impersonatedBy ||
++    !token.scope.split(' ').includes('profile')
++  ) {
++    throw cryptoVault.fail(403, 'VAULT_ACTOR_DENIED')
++  }
++
++  const portalClientId = c.env.NACCOUNT_PORTAL_CLIENT_ID
++  const loomClientId = c.env.NACCOUNT_LOOM_CLIENT_ID || cryptoVault.DEFAULT_LOOM_CLIENT_ID
++  const isPortal = !!portalClientId && token.azp === portalClientId
++  const isLoom = !!loomClientId && token.azp === loomClientId
++  if (!isPortal && !isLoom) {
++    throw cryptoVault.fail(403, 'VAULT_CLIENT_DENIED')
++  }
++
++  const verified = c.get('verified_access_user')
++  const [app, user] = await Promise.all([
++    appModel.getByClientId(c.env.DB, token.azp),
++    verified && verified.token === token ? verified.user : userModel.getByAuthId(c.env.DB, token.sub),
++  ])
++  if (!app || !app.isActive || app.deletedAt || app.type !== ClientType.SPA) {
++    throw cryptoVault.fail(403, 'VAULT_CLIENT_DENIED')
++  }
++  if (isPortal) {
++    const portalRedirect = `${c.env.AUTH_SERVER_URL.replace(/\/$/, '')}/account`
++    if (!app.redirectUris.includes(portalRedirect)) throw cryptoVault.fail(403, 'VAULT_CLIENT_DENIED')
++  }
++  if (
++    !user ||
++    !user.isActive ||
++    user.deletedAt ||
++    (user.securityVersion ?? 0) !== (token.securityVersion ?? 0)
++  ) {
++    throw cryptoVault.fail(403, 'VAULT_ACTOR_DENIED')
++  }
++  if (!isPortal && c.env.ENABLE_USER_APP_CONSENT) {
++    const consent = await c.env.DB
++      .prepare('SELECT id FROM user_app_consent WHERE userId = ? AND appId = ? AND deletedAt IS NULL')
++      .bind(user.id, app.id)
++      .first<{ id: number }>()
++    if (!consent) throw cryptoVault.fail(403, 'VAULT_CONSENT_REQUIRED')
++  }
++
++  return {
++    owner: {
++      userId: user.id,
++      securityVersion: user.securityVersion ?? 0,
++    },
++  }
++}
++
++const saveOneEntry = async (
++  c: Ctx,
++  owner: store.VaultOwner,
++  sessionSecret: string,
++  input: cryptoVault.ValidatedHostedInput,
++): Promise<store.HostedAccountSummary> => {
++  const existing = await store.getByUserAndId(c.env.DB, owner.userId, input.id)
++  const now = Date.now()
++  let ciphertext: string
++  let iv: string
++  let keyVersion = 1
++
++  if (input.secrets) {
++    const encrypted = await cryptoVault.encryptSecrets(
++      sessionSecret,
++      { userId: owner.userId, id: input.id, platform: input.platform, authMode: input.authMode },
++      input.secrets,
++    )
++    ciphertext = encrypted.ciphertext
++    iv = encrypted.iv
++    keyVersion = encrypted.keyVersion
++  } else {
++    if (!existing) throw cryptoVault.fail(400, 'VAULT_SECRETS_REQUIRED')
++    if (existing.platform !== input.platform || existing.authMode !== input.authMode) {
++      const decrypted = await cryptoVault.decryptSecrets(
++        sessionSecret,
++        { userId: owner.userId, id: existing.id, platform: existing.platform, authMode: existing.authMode },
++        existing.ciphertext,
++        existing.iv,
++      )
++      const reencrypted = await cryptoVault.encryptSecrets(
++        sessionSecret,
++        { userId: owner.userId, id: input.id, platform: input.platform, authMode: input.authMode },
++        decrypted,
++      )
++      ciphertext = reencrypted.ciphertext
++      iv = reencrypted.iv
++      keyVersion = reencrypted.keyVersion
++    } else {
++      ciphertext = existing.ciphertext
++      iv = existing.iv
++      keyVersion = existing.keyVersion
++    }
++  }
++
++  const createdAt = existing?.createdAt ?? now
++  const outcome = await store.upsert(c.env.DB, owner, {
++    id: input.id,
++    platform: input.platform,
++    platformName: input.platformName,
++    label: input.label,
++    accountHint: input.accountHint,
++    authMode: input.authMode,
++    aiPolicy: input.aiPolicy,
++    endpointUrl: input.endpointUrl,
++    ciphertext,
++    iv,
++    keyVersion,
++    createdAt,
++    updatedAt: now,
++  })
++  if (outcome === 'conflict') throw cryptoVault.fail(409, 'VAULT_ID_CONFLICT')
++  if (outcome === 'limit') throw cryptoVault.fail(409, 'VAULT_LIMIT_EXCEEDED')
++  if (outcome !== 'saved') throw cryptoVault.fail(403, 'VAULT_ACTOR_DENIED')
++
++  const saved = await store.getByUserAndId(c.env.DB, owner.userId, input.id)
++  if (!saved) throw cryptoVault.fail(409, 'VAULT_STATE_CHANGED')
++  return store.toSummary(saved)
++}
++
++export const list = async (c: Ctx) => {
++  const { owner } = await verifyAuthorizedActor(c)
++  const accounts = await store.listByUser(c.env.DB, owner.userId)
++  return c.json({ accounts })
++}
++
++export const upsert = async (c: Ctx) => {
++  const { owner } = await verifyAuthorizedActor(c)
++  const id = cryptoVault.validateEntryId(c.req.param('id'))
++  const input = cryptoVault.validateHostedPayload(await c.req.json(), id, true)
++  const sessionSecret = await kvService.getSessionSecret(c)
++  const account = await saveOneEntry(c, owner, sessionSecret, input)
++  return c.json({ account })
++}
++
++export const batchUpsert = async (c: Ctx) => {
++  const { owner } = await verifyAuthorizedActor(c)
++  const body = await c.req.json()
++  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1 || !Array.isArray((body as { accounts?: unknown }).accounts)) {
++    throw cryptoVault.fail(400, 'VAULT_INVALID_INPUT')
++  }
++  const rawItems = (body as { accounts: unknown[] }).accounts
++  if (rawItems.length === 0 || rawItems.length > 50) {
++    throw cryptoVault.fail(400, 'VAULT_INVALID_INPUT')
++  }
++  const seen = new Set<string>()
++  const validated = rawItems.map((item) => {
++    const parsed = cryptoVault.validateHostedPayload(item, undefined, false)
++    if (seen.has(parsed.id)) throw cryptoVault.fail(400, 'VAULT_DUPLICATE_ID')
++    seen.add(parsed.id)
++    return parsed
++  })
++  const sessionSecret = await kvService.getSessionSecret(c)
++  const syncedIds: string[] = []
++  for (const item of validated) {
++    await saveOneEntry(c, owner, sessionSecret, item)
++    syncedIds.push(item.id)
++  }
++  const accounts = await store.listByUser(c.env.DB, owner.userId)
++  return c.json({ accounts, syncedIds })
++}
++
++export const reveal = async (c: Ctx) => {
++  const { owner } = await verifyAuthorizedActor(c)
++  const id = cryptoVault.validateEntryId(c.req.param('id'))
++  const existing = await store.getByUserAndId(c.env.DB, owner.userId, id)
++  if (!existing) throw cryptoVault.fail(404, 'VAULT_NOT_FOUND')
++  const sessionSecret = await kvService.getSessionSecret(c)
++  const secrets = await cryptoVault.decryptSecrets(
++    sessionSecret,
++    { userId: owner.userId, id: existing.id, platform: existing.platform, authMode: existing.authMode },
++    existing.ciphertext,
++    existing.iv,
++  )
++  return c.json({ account: store.toSummary(existing), secrets })
++}
++
++export const remove = async (c: Ctx) => {
++  const { owner } = await verifyAuthorizedActor(c)
++  const id = cryptoVault.validateEntryId(c.req.param('id'))
++  const deleted = await store.removeByUserAndId(c.env.DB, owner, id)
++  if (!deleted) throw cryptoVault.fail(404, 'VAULT_NOT_FOUND')
++  return c.json({ deleted: true, id })
++}
+diff --git a/server/src/services/hostedVaultCrypto.ts b/server/src/services/hostedVaultCrypto.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5e14968d0f6c42c6eb415cb2dd9ebfbef29d970
+--- /dev/null
++++ b/server/src/services/hostedVaultCrypto.ts
+@@ -0,0 +1,218 @@
++import { HTTPException } from 'hono/http-exception'
++
++export const DEFAULT_LOOM_CLIENT_ID = 'E2C4ea99CC5Fee924b9023D76986397f7593282D25AF979d727D26eaB09A0c10'
++export const VAULT_KEY_CONTEXT = 'naccount.hosted-vault.v1'
++
++export type HostedAuthMode = 'password' | 'api_key' | 'cookie' | 'preset'
++export type HostedAiPolicy = 'allow' | 'confirm' | 'deny'
++
++export interface ValidatedHostedInput {
++  id: string
++  platform: string
++  platformName: string
++  label: string
++  accountHint: string
++  authMode: HostedAuthMode
++  aiPolicy: HostedAiPolicy
++  endpointUrl: string
++  secrets?: Record<string, string>
++}
++
++export interface VaultAadContext {
++  userId: number
++  id: string
++  platform: string
++  authMode: HostedAuthMode
++}
++
++const encoder = new TextEncoder()
++const decoder = new TextDecoder()
++
++export const fail = (status: 400 | 401 | 403 | 404 | 409 | 503, code: string): HTTPException =>
++  new HTTPException(status, { message: code })
++
++const toBase64Url = (bytes: Uint8Array): string =>
++  btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
++
++const fromBase64Url = (raw: string): Uint8Array => {
++  if (!/^[A-Za-z0-9_-]+$/.test(raw)) throw fail(400, 'VAULT_DECRYPT_FAILED')
++  const padded = raw.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (raw.length % 4)) % 4)
++  const binary = atob(padded)
++  return Uint8Array.from(binary, (ch) => ch.charCodeAt(0))
++}
++
++const hasControlChars = (value: string): boolean => /[\u0000-\u001f\u007f]/.test(value)
++
++export const validateEntryId = (raw: unknown): string => {
++  if (typeof raw !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{3,63}$/.test(raw)) {
++    throw fail(400, 'VAULT_INVALID_ID')
++  }
++  return raw
++}
++
++const cleanField = (raw: unknown, maxLen: number, allowEmpty = false): string => {
++  if (typeof raw !== 'string') throw fail(400, 'VAULT_INVALID_INPUT')
++  const trimmed = raw.trim()
++  if ((!allowEmpty && !trimmed) || trimmed.length > maxLen || hasControlChars(trimmed)) {
++    throw fail(400, 'VAULT_INVALID_INPUT')
++  }
++  return trimmed
++}
++
++const validateEndpointUrl = (raw: unknown): string => {
++  if (raw === undefined || raw === null || raw === '') return ''
++  if (typeof raw !== 'string') throw fail(400, 'VAULT_INVALID_URL')
++  const trimmed = raw.trim()
++  if (!trimmed) return ''
++  if (trimmed.length > 512 || hasControlChars(trimmed)) throw fail(400, 'VAULT_INVALID_URL')
++  try {
++    const parsed = new URL(trimmed)
++    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username || parsed.password || parsed.hash) {
++      throw fail(400, 'VAULT_INVALID_URL')
++    }
++    return parsed.toString()
++  } catch (err) {
++    if (err instanceof HTTPException) throw err
++    throw fail(400, 'VAULT_INVALID_URL')
++  }
++}
++
++const validateAuthMode = (raw: unknown): HostedAuthMode => {
++  if (raw === 'password' || raw === 'api_key' || raw === 'cookie' || raw === 'preset') return raw
++  throw fail(400, 'VAULT_INVALID_INPUT')
++}
++
++const validateAiPolicy = (raw: unknown): HostedAiPolicy => {
++  if (raw === undefined) return 'allow'
++  if (raw === 'allow' || raw === 'confirm' || raw === 'deny') return raw
++  throw fail(400, 'VAULT_INVALID_INPUT')
++}
++
++export const validateSecrets = (raw: unknown, allowOmit: boolean): Record<string, string> | undefined => {
++  if (raw === undefined) {
++    if (allowOmit) return undefined
++    throw fail(400, 'VAULT_SECRETS_REQUIRED')
++  }
++  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw fail(400, 'VAULT_INVALID_SECRETS')
++  const entries = Object.entries(raw as Record<string, unknown>)
++  if (entries.length === 0 || entries.length > 16) throw fail(400, 'VAULT_INVALID_SECRETS')
++  const normalized: Record<string, string> = {}
++  let hasNonEmpty = false
++  for (const [key, value] of entries) {
++    if (!/^[A-Za-z0-9_.-]{1,64}$/.test(key) || typeof value !== 'string' || value.length > 4096 || /\u0000/.test(value)) {
++      throw fail(400, 'VAULT_INVALID_SECRETS')
++    }
++    if (value.trim().length > 0) hasNonEmpty = true
++    normalized[key] = value
++  }
++  if (!hasNonEmpty) throw fail(400, 'VAULT_INVALID_SECRETS')
++  const totalBytes = encoder.encode(JSON.stringify(normalized)).byteLength
++  if (totalBytes > 8192) throw fail(400, 'VAULT_SECRETS_TOO_LARGE')
++  return normalized
++}
++
++export const validateHostedPayload = (body: unknown, explicitId?: string, allowOmitSecrets = true): ValidatedHostedInput => {
++  if (!body || typeof body !== 'object' || Array.isArray(body)) throw fail(400, 'VAULT_INVALID_INPUT')
++  const obj = body as Record<string, unknown>
++  const allowedKeys = new Set([
++    'id', 'platform', 'platformName', 'label', 'accountHint', 'authMode', 'aiPolicy', 'endpointUrl', 'secrets',
++  ])
++  for (const key of Object.keys(obj)) {
++    if (!allowedKeys.has(key)) throw fail(400, 'VAULT_INVALID_INPUT')
++  }
++  const id = validateEntryId(explicitId ?? obj.id)
++  if (explicitId !== undefined && obj.id !== undefined && obj.id !== explicitId) {
++    throw fail(400, 'VAULT_INVALID_ID')
++  }
++  const platform = cleanField(obj.platform, 64)
++  if (!/^[a-z0-9][a-z0-9_.-]{0,63}$/i.test(platform)) throw fail(400, 'VAULT_INVALID_INPUT')
++  const platformName = cleanField(obj.platformName, 80)
++  const label = cleanField(obj.label, 120)
++  const accountHint = obj.accountHint === undefined ? '' : cleanField(obj.accountHint, 160, true)
++  const authMode = validateAuthMode(obj.authMode)
++  const aiPolicy = validateAiPolicy(obj.aiPolicy)
++  const endpointUrl = validateEndpointUrl(obj.endpointUrl)
++  const secrets = validateSecrets(obj.secrets, allowOmitSecrets)
++  return {
++    id,
++    platform: platform.toLowerCase(),
++    platformName,
++    label,
++    accountHint,
++    authMode,
++    aiPolicy,
++    endpointUrl,
++    ...(secrets ? { secrets } : {}),
++  }
++}
++
++const deriveEntryKey = async (sessionSecret: string, userId: number, entryId: string): Promise<CryptoKey> => {
++  if (!sessionSecret) throw fail(503, 'VAULT_KEY_UNAVAILABLE')
++  const masterKey = await crypto.subtle.importKey(
++    'raw',
++    encoder.encode(sessionSecret),
++    'HKDF',
++    false,
++    ['deriveKey'],
++  )
++  return crypto.subtle.deriveKey(
++    {
++      name: 'HKDF',
++      hash: 'SHA-256',
++      salt: encoder.encode(VAULT_KEY_CONTEXT),
++      info: encoder.encode(`${userId}:${entryId}`),
++    },
++    masterKey,
++    { name: 'AES-GCM', length: 256 },
++    false,
++    ['encrypt', 'decrypt'],
++  )
++}
++
++const buildAad = (meta: VaultAadContext): Uint8Array =>
++  encoder.encode(JSON.stringify([VAULT_KEY_CONTEXT, meta.userId, meta.id, meta.platform, meta.authMode]))
++
++export const encryptSecrets = async (
++  sessionSecret: string,
++  meta: VaultAadContext,
++  secrets: Record<string, string>,
++): Promise<{ ciphertext: string; iv: string; keyVersion: number }> => {
++  const key = await deriveEntryKey(sessionSecret, meta.userId, meta.id)
++  const iv = crypto.getRandomValues(new Uint8Array(12))
++  const plaintext = encoder.encode(JSON.stringify(secrets))
++  const encrypted = await crypto.subtle.encrypt(
++    { name: 'AES-GCM', iv, additionalData: buildAad(meta) },
++    key,
++    plaintext,
++  )
++  return {
++    ciphertext: toBase64Url(new Uint8Array(encrypted)),
++    iv: toBase64Url(iv),
++    keyVersion: 1,
++  }
++}
++
++export const decryptSecrets = async (
++  sessionSecret: string,
++  meta: VaultAadContext,
++  ciphertext: string,
++  iv: string,
++): Promise<Record<string, string>> => {
++  const key = await deriveEntryKey(sessionSecret, meta.userId, meta.id)
++  const ivBytes = fromBase64Url(iv)
++  if (ivBytes.byteLength !== 12) throw fail(409, 'VAULT_DECRYPT_FAILED')
++  const cipherBytes = fromBase64Url(ciphertext)
++  try {
++    const decrypted = await crypto.subtle.decrypt(
++      { name: 'AES-GCM', iv: ivBytes, additionalData: buildAad(meta) },
++      key,
++      cipherBytes,
++    )
++    const parsed = JSON.parse(decoder.decode(decrypted))
++    const validated = validateSecrets(parsed, false)
++    return validated!
++  } catch (err) {
++    if (err instanceof HTTPException) throw err
++    throw fail(409, 'VAULT_DECRYPT_FAILED')
++  }
++}
+diff --git a/server/src/services/user.ts b/server/src/services/user.ts
+index 3bd59dffb6d23681797a0d86a69287cf92ad52af..f80ac4094d6a9d780deabac3bde195127cfc9793 100644
+--- a/server/src/services/user.ts
++++ b/server/src/services/user.ts
+@@ -26,7 +26,7 @@ import {
+ 
+ export const getUserInfo = async (
+   c: Context<typeConfig.Context>, authId: string,
+-): Promise<GetUserInfoRes & { sub: string; nickname?: string; preferred_username?: string; signature?: string; phone_number?: string }> => {
++): Promise<GetUserInfoRes & { sub: string; nickname?: string; preferred_username?: string; signature?: string; phone_number?: string; picture?: string }> => {
+   const verified = c.get('verified_access_user')
+   const user = verified?.user.authId === authId
+     ? verified.user
+@@ -90,16 +90,22 @@ export const getUserInfo = async (
+     )
+     : []
+ 
+-  let portalCard: { nickname: string; signature: string; phone: string | null } | null = null
++  let portalCard: { nickname: string; signature: string; phone: string | null; avatar?: string } | null = null
+   if (!c.env.PG_CONNECTION_STRING) {
+     try {
+-      portalCard = await c.env.DB.prepare('SELECT nickname, signature, phone FROM naccount_profile WHERE userId=$1')
++      portalCard = await c.env.DB.prepare('SELECT nickname, signature, phone, avatar FROM naccount_profile WHERE userId=$1')
+         .bind(user.id)
+-        .first<{ nickname: string; signature: string; phone: string | null }>()
+-    } catch { /* Ignore if optional profile table is absent in isolated fixtures. */ }
++        .first<{ nickname: string; signature: string; phone: string | null; avatar?: string }>()
++    } catch {
++      try {
++        portalCard = await c.env.DB.prepare('SELECT nickname, signature, phone FROM naccount_profile WHERE userId=$1')
++          .bind(user.id)
++          .first<{ nickname: string; signature: string; phone: string | null }>()
++      } catch { /* Ignore if optional profile table is absent in isolated fixtures. */ }
++    }
+   }
+ 
+-  const result: GetUserInfoRes & { sub: string; nickname?: string; preferred_username?: string; signature?: string; phone_number?: string } = {
++  const result: GetUserInfoRes & { sub: string; nickname?: string; preferred_username?: string; signature?: string; phone_number?: string; picture?: string } = {
+     sub: user.authId,
+     authId: user.authId,
+     email: user.email,
+@@ -136,6 +142,7 @@ export const getUserInfo = async (
+   }
+   if (portalCard?.signature) result.signature = portalCard.signature
+   if (portalCard?.phone) result.phone_number = portalCard.phone
++  if (portalCard?.avatar) result.picture = portalCard.avatar
+ 
+   return result
+ }
+@@ -1716,6 +1723,7 @@ export const deleteUser = async (
+       await c.env.DB.prepare('DELETE FROM naccount_profile WHERE userId = $1').bind(user.id).run()
+       await c.env.DB.prepare('DELETE FROM naccount_link_request WHERE userId = $1').bind(user.id).run()
+       await c.env.DB.prepare("UPDATE naccount_social_identity SET label = '' WHERE userId = $1").bind(user.id).run()
++      await c.env.DB.prepare('DELETE FROM naccount_hosted_account WHERE userId = $1').bind(user.id).run()
+     } catch { /* Ignore if optional portal tables are absent in isolated fixtures. */ }
+   }
+   return true

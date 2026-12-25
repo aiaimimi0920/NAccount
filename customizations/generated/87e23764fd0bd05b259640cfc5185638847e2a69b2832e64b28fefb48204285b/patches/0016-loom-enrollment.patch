@@ -1,0 +1,613 @@
+From dba98148201d79eb23fb0f9e51034d1a2a049d75 Mon Sep 17 00:00:00 2001
+From: aiaimimi0920 <153103332+aiaimimi0920@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 17:24:48 +0800
+Subject: [PATCH] feat(loom): add installation registration and ticket
+ enrollment
+
+NAccount-Patch-Topic: loom-enrollment
+---
+ .../sqlite/0052_naccount_loom_enrollment.sql  |  25 ++++
+ .../__tests__/normal/loom-enrollment.test.ts  | 127 ++++++++++++++++++
+ server/src/configs/type.ts                    |   3 +
+ server/src/middlewares/setup.ts               |   3 +-
+ server/src/models/loomBinding.ts              |  63 +++++++++
+ server/src/router.tsx                         |   5 +-
+ server/src/routes/loomEnrollment.ts           |  27 ++++
+ server/src/services/loomEnrollment.ts         |  92 +++++++++++++
+ server/src/services/loomEnrollmentProof.ts    |  59 ++++++++
+ server/src/tests/loomEnrollment.ts            |  93 +++++++++++++
+ 10 files changed, 495 insertions(+), 2 deletions(-)
+ create mode 100644 server/migrations/sqlite/0052_naccount_loom_enrollment.sql
+ create mode 100644 server/src/__tests__/normal/loom-enrollment.test.ts
+ create mode 100644 server/src/models/loomBinding.ts
+ create mode 100644 server/src/routes/loomEnrollment.ts
+ create mode 100644 server/src/services/loomEnrollment.ts
+ create mode 100644 server/src/services/loomEnrollmentProof.ts
+ create mode 100644 server/src/tests/loomEnrollment.ts
+
+diff --git a/server/migrations/sqlite/0052_naccount_loom_enrollment.sql b/server/migrations/sqlite/0052_naccount_loom_enrollment.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4f4a543f6c0dc41a9030489ce109409e4edeb77
+--- /dev/null
++++ b/server/migrations/sqlite/0052_naccount_loom_enrollment.sql
+@@ -0,0 +1,25 @@
++-- Registration only: this is not an online device session or an execution grant.
++CREATE TABLE naccount_loom_binding (
++  loomId TEXT PRIMARY KEY,
++  userId INTEGER NOT NULL REFERENCES user(id),
++  clientId TEXT NOT NULL,
++  publicKey TEXT NOT NULL UNIQUE,
++  label TEXT NOT NULL,
++  bindingVersion INTEGER NOT NULL DEFAULT 1,
++  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'revoked')),
++  createdAt INTEGER NOT NULL,
++  revokedAt INTEGER,
++  enrollmentGeneration INTEGER NOT NULL DEFAULT 0,
++  lastProofAt INTEGER NOT NULL DEFAULT 0,
++  grantHash TEXT,
++  grantExpiresAt INTEGER,
++  grantSecurityVersion INTEGER,
++  grantAudience TEXT,
++  grantConsumer TEXT,
++  consumedAt INTEGER
++);
++CREATE INDEX idx_loom_binding_owner ON naccount_loom_binding(userId, createdAt);
++CREATE UNIQUE INDEX idx_loom_pending_grant ON naccount_loom_binding(grantHash) WHERE grantHash IS NOT NULL;
++INSERT INTO scope(name,type,note) VALUES
++  ('loom.bind','spa','Register an installation for read-only orchestration discovery; no device execution permission.'),
++  ('loom.enroll.consume','s2s','Consume installation enrollment tickets for the configured Orchestrator only.');
+diff --git a/server/src/__tests__/normal/loom-enrollment.test.ts b/server/src/__tests__/normal/loom-enrollment.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..40ff82b47b25fc9218958c577b1ec78bc486426a
+--- /dev/null
++++ b/server/src/__tests__/normal/loom-enrollment.test.ts
+@@ -0,0 +1,127 @@
++import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
++import { fixture, Fixture } from 'tests/loomEnrollment'
++import * as wire from 'services/loomEnrollmentProof'
++
++let f: Fixture
++beforeEach(async () => { f = await fixture() })
++afterEach(() => { f.db.close(); vi.unstubAllEnvs(); vi.restoreAllMocks() })
++const row = () => f.db.prepare('SELECT * FROM naccount_loom_binding').get() as any
++
++describe('Loom installation registration, real JWT/Ed25519 and SQLite', () => {
++  it('binds stable identity, mints a hashed ticket and consumes it via the real S2S OAuth path', async () => {
++    expect(await f.bind()).toMatchObject({ loomId: f.loomId, created: true, status: 'active' })
++    const again = await f.call('bindings', await f.bindInput())
++    expect(again.status).toBe(200)
++    expect(await again.json()).toMatchObject({ loomId: f.loomId, created: false })
++    const grant = await f.grant()
++    expect(grant.enrollmentEndpoint).toBe(f.audience + '/v1/loom/enroll')
++    expect(row().grantHash).not.toBe(grant.ticket)
++    expect(JSON.stringify(row())).not.toContain(grant.ticket)
++    const oauth = await f.actualServiceToken()
++    expect(oauth.status, await oauth.clone().text()).toBe(200)
++    const token = await oauth.json() as any
++    expect(token.scope).toBe('loom.enroll.consume')
++    const result = await f.call('enrollment/consume', await f.consumeInput(grant.ticket), token.access_token)
++    expect(result.status, await result.clone().text()).toBe(200)
++    expect(await result.json()).toMatchObject({ protocol: 'loom.enrollment.v1', subject: 'owner-a',
++      issuer: f.issuer, audience: f.audience, loomId: f.loomId, publicKey: f.publicKey,
++      bindingVersion: 1, enrollmentGeneration: 1 })
++    expect((await f.consume(grant.ticket)).status).toBe(409)
++    expect(result.headers.get('Cache-Control')).toBe('no-store')
++  })
++  it('keeps owners separate and cannot silently reassign or resurrect a revoked key', async () => {
++    await f.bind()
++    const b = await f.token({ sub: 'owner-b' })
++    expect((await f.call('bindings', await f.bindInput('owner-b'), b)).status).toBe(403)
++    expect(await (await f.call('bindings', undefined, b, 'GET')).json()).toEqual({ bindings: [] })
++    const ticket = await f.grant()
++    expect((await f.call(`bindings/${f.loomId}`, undefined, b, 'DELETE')).status).toBe(403)
++    expect((await f.call(`bindings/${f.loomId}`, undefined, f.userToken, 'DELETE')).status).toBe(200)
++    expect(row()).toMatchObject({ status: 'revoked', bindingVersion: 2, grantHash: null })
++    expect((await f.consume(ticket.ticket)).status).toBe(409)
++    expect((await f.call('bindings', await f.bindInput())).status).toBe(409)
++    expect((await f.call(`bindings/${f.loomId}`, undefined, f.userToken, 'DELETE')).status).toBe(200)
++    expect(row().bindingVersion).toBe(2)
++  })
++  it('replaces outstanding grants, rejects grant-proof replay and permits only one concurrent consumer', async () => {
++    await f.bind()
++    const input = await f.grantInput()
++    const first = await (await f.call(`bindings/${f.loomId}/grants`, input)).json() as any
++    expect((await f.call(`bindings/${f.loomId}/grants`, input)).status).toBe(409)
++    const second = await f.grant()
++    expect(second.enrollmentGeneration).toBe(2)
++    expect((await f.consume(first.ticket)).status).toBe(409)
++    const results = await Promise.all([f.consume(second.ticket), f.consume(second.ticket)])
++    expect(results.map((r) => r.status).sort()).toEqual([200, 409])
++  })
++  it('does not consume a grant on bad proof, wrong audience or caller-specified owner', async () => {
++    await f.bind()
++    const { ticket } = await f.grant(), body = await f.consumeInput(ticket)
++    for (const change of [{ audience: 'https://other.example.test' }, { signature: 'A'.repeat(86) + '==' },
++      { subject: 'owner-b' }, { workspace: 'attacker' }]) {
++      expect((await f.call('enrollment/consume', { ...body, ...change }, f.serviceToken)).status).not.toBe(200)
++      expect(row().consumedAt).toBeNull()
++    }
++    expect((await f.consume(ticket)).status).toBe(200)
++  })
++  it.each([
++    ['disabled user', "UPDATE user SET isActive=0 WHERE authId='owner-a'"],
++    ['deleted user', "UPDATE user SET deletedAt=CURRENT_TIMESTAMP WHERE authId='owner-a'"],
++    ['password epoch', "UPDATE user SET securityVersion=securityVersion+1 WHERE authId='owner-a'"],
++    ['Loom app', "UPDATE app SET isActive=0 WHERE clientId='loom-fixture'"],
++    ['Orch app', "UPDATE app SET isActive=0 WHERE clientId='orch-fixture'"],
++    ['Loom scope', "UPDATE scope SET deletedAt=CURRENT_TIMESTAMP WHERE name='loom.bind'"],
++    ['consumer scope', "UPDATE scope SET deletedAt=CURRENT_TIMESTAMP WHERE name='loom.enroll.consume'"],
++    ['app grant', "UPDATE app_scope SET deletedAt=CURRENT_TIMESTAMP WHERE appId=(SELECT id FROM app WHERE clientId='loom-fixture')"],
++    ['consent', "UPDATE user_app_consent SET deletedAt=CURRENT_TIMESTAMP"],
++    ['consent scopes', "UPDATE user_app_consent SET scopes='[]'"],
++  ])('rechecks current %s when consuming an already-issued ticket', async (_kind, sql) => {
++    await f.bind()
++    const { ticket } = await f.grant()
++    f.db.exec(sql)
++    expect((await f.consume(ticket)).status).not.toBe(200)
++    expect(row().consumedAt).toBeNull()
++  })
++  it('rejects generation/identity changes after proof verification and expires tickets atomically', async () => {
++    await f.bind()
++    const { ticket } = await f.grant()
++    const original = wire.verify
++    vi.spyOn(wire, 'verify').mockImplementationOnce(async (...args) => {
++      await original(...args)
++      f.db.exec('UPDATE naccount_loom_binding SET enrollmentGeneration=enrollmentGeneration+1')
++    })
++    expect((await f.consume(ticket)).status).toBe(409)
++    expect(row().consumedAt).toBeNull()
++    f.db.exec('UPDATE naccount_loom_binding SET grantExpiresAt=0')
++    expect((await f.consume(ticket)).status).toBe(409)
++  })
++  it.each([
++    { tokenType: 'service' }, { azp: 'naccount-user-portal' }, { scope: 'openid profile' },
++    { impersonatedBy: 'admin' }, { securityVersion: 7 },
++  ])('rejects wrong user token purpose/client/scope/epoch: %j', async (claims) => {
++    expect((await f.call('bindings', await f.bindInput(), await f.token(claims))).status).not.toBe(201)
++    expect(row()).toBeUndefined()
++  })
++  it('rejects anonymous, service root, unsupported storage and malformed proofs without leaking input', async () => {
++    const body = await f.bindInput()
++    expect((await f.call('bindings', body, '')).status).toBe(401)
++    const malformed = await f.call('bindings', { ...body, privateKey: 'secret-marker' })
++    expect(malformed.status).toBe(400)
++    expect(await malformed.text()).not.toContain('secret-marker')
++    expect((await f.call('bindings', { ...body, publicKey: f.publicKey.trimEnd().replace(/=$/, '') })).status).toBe(400)
++    await f.bind()
++    const { ticket } = await f.grant()
++    const root = await f.token({ tokenType: 'service', sub: 'orch-fixture', azp: 'orch-fixture', scope: 'root' })
++    expect((await f.call('enrollment/consume', await f.consumeInput(ticket), root)).status).toBe(403)
++    f.env.PG_CONNECTION_STRING = 'postgresql://not-used.invalid'
++    expect((await f.call('bindings', undefined, f.userToken, 'GET')).status).toBe(503)
++  })
++  it('respects disabled consent policy without skipping app grants or later consent enforcement', async () => {
++    f.env.ENABLE_USER_APP_CONSENT = false
++    f.db.exec('DELETE FROM user_app_consent')
++    await f.bind()
++    const { ticket } = await f.grant()
++    f.env.ENABLE_USER_APP_CONSENT = true
++    expect((await f.consume(ticket)).status).toBe(409)
++  })
++})
+diff --git a/server/src/configs/type.ts b/server/src/configs/type.ts
+index 28f1a6dcaecd0516fc32bcff1136ce00d6a20ab7..15119959871cd8fe117f3ad42edf52f725fd075a 100644
+--- a/server/src/configs/type.ts
++++ b/server/src/configs/type.ts
+@@ -49,6 +49,9 @@ export type Bindings = {
+   AUTH_SERVER_URL: string;
+   NACCOUNT_PORTAL_CLIENT_ID?: string;
+   NACCOUNT_PUBLIC_APP_IDS?: string[];
++  NACCOUNT_LOOM_CLIENT_ID?: string;
++  NACCOUNT_ORCH_CLIENT_ID?: string;
++  NACCOUNT_ORCH_ORIGIN?: string;
+   GOOGLE_AUTH_CLIENT_SECRET?: string;
+   ENABLE_SIGN_UP: boolean;
+   ENABLE_PASSWORD_SIGN_IN: boolean;
+diff --git a/server/src/middlewares/setup.ts b/server/src/middlewares/setup.ts
+index 5d4191f55e438ef751cb9e76866b764a4ccab8a7..750c3d7790fd6fc368741940185406b4366a55db 100644
+--- a/server/src/middlewares/setup.ts
++++ b/server/src/middlewares/setup.ts
+@@ -34,7 +34,8 @@ export const session = async (
+   c: Context<typeConfig.Context>, next: Next,
+ ) => {
+   const { SERVER_SESSION_EXPIRES_IN: expiresIn } = env(c)
+-  if (!expiresIn || statelessPaths.has(c.req.path) || c.req.path.startsWith('/account/') || c.req.path.startsWith('/api/v1/')) {
++  if (!expiresIn || statelessPaths.has(c.req.path) || c.req.path.startsWith('/account/') ||
++      c.req.path.startsWith('/api/v1/') || c.req.path.startsWith('/api/loom/v1/')) {
+     await next()
+     return
+   }
+diff --git a/server/src/models/loomBinding.ts b/server/src/models/loomBinding.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..eea82485bf03f6e675ff75a2afc04fcc858e0f80
+--- /dev/null
++++ b/server/src/models/loomBinding.ts
+@@ -0,0 +1,63 @@
++export interface Binding {
++  loomId: string; userId: number; clientId: string; publicKey: string; label: string;
++  bindingVersion: number; status: 'active' | 'revoked'; createdAt: number; revokedAt: number | null;
++  enrollmentGeneration: number; lastProofAt: number; grantHash: string | null;
++  grantExpiresAt: number | null; grantSecurityVersion: number | null;
++  grantAudience: string | null; grantConsumer: string | null; consumedAt: number | null;
++}
++export interface Owner { userId: number; version: number; clientId: string; consent: boolean }
++
++// These predicates run inside the mutation itself, not only before network/crypto work.
++const allowedApp = `SELECT a.id FROM app a JOIN app_scope aps ON aps.appId=a.id
++  JOIN scope s ON s.id=aps.scopeId WHERE a.clientId=? AND a.type=? AND a.isActive=1
++  AND a.deletedAt IS NULL AND aps.deletedAt IS NULL AND s.deletedAt IS NULL AND s.type=? AND s.name=?`
++const allowedOwner = `SELECT u.id FROM user u WHERE u.id=? AND u.isActive=1 AND u.deletedAt IS NULL
++  AND COALESCE(u.securityVersion,0)=? AND EXISTS (${allowedApp})
++  AND (?=0 OR EXISTS (SELECT 1 FROM user_app_consent c JOIN app a ON a.id=c.appId
++    JOIN json_each(CASE WHEN json_valid(c.scopes) THEN c.scopes ELSE '[]' END) granted
++    WHERE c.userId=u.id AND a.clientId=? AND c.deletedAt IS NULL AND granted.value='loom.bind'))`
++const ownerArgs = (owner: Owner) => [
++  owner.userId, owner.version, owner.clientId, 'spa', 'spa', 'loom.bind', Number(owner.consent), owner.clientId,
++]
++export const appAllowed = (db: D1Database, client: string, type: string, scope: string) =>
++  db.prepare(allowedApp).bind(client, type, type, scope).first<{ id: number }>()
++export const ownerAllowed = (db: D1Database, owner: Owner) =>
++  db.prepare(allowedOwner).bind(...ownerArgs(owner)).first<{ id: number }>()
++export const get = (db: D1Database, id: string) =>
++  db.prepare('SELECT * FROM naccount_loom_binding WHERE loomId=?').bind(id).first<Binding>()
++export const pending = (db: D1Database, digest: string) =>
++  db.prepare('SELECT * FROM naccount_loom_binding WHERE grantHash=?').bind(digest).first<Binding>()
++export const list = async (db: D1Database, userId: number) =>
++  (await db.prepare('SELECT * FROM naccount_loom_binding WHERE userId=? ORDER BY createdAt,loomId').bind(userId).all<Binding>()).results
++
++export const create = (db: D1Database, owner: Owner, id: string, key: string, label: string) =>
++  db.prepare(`INSERT INTO naccount_loom_binding(loomId,userId,clientId,publicKey,label,createdAt)
++    SELECT ?,?,?,?, ?,? WHERE EXISTS (${allowedOwner})
++    AND (SELECT COUNT(*) FROM naccount_loom_binding WHERE userId=?)<128
++    ON CONFLICT(loomId) DO NOTHING RETURNING *`)
++    .bind(id, owner.userId, owner.clientId, key, label, Date.now(), ...ownerArgs(owner), owner.userId).first<Binding>()
++
++export function issue(db: D1Database, owner: Owner, binding: Binding, digest: string,
++  timestamp: number, audience: string, consumer: string, expires: number) {
++  return db.prepare(`UPDATE naccount_loom_binding SET grantHash=?,grantExpiresAt=?,grantSecurityVersion=?,
++    grantAudience=?,grantConsumer=?,consumedAt=NULL,lastProofAt=?,enrollmentGeneration=enrollmentGeneration+1
++    WHERE loomId=? AND userId=? AND clientId=? AND bindingVersion=? AND status='active' AND lastProofAt<?
++    AND EXISTS (${allowedOwner}) AND EXISTS (${allowedApp}) RETURNING *`)
++    .bind(digest, expires, owner.version, audience, consumer, timestamp, binding.loomId,
++      owner.userId, owner.clientId, binding.bindingVersion, timestamp, ...ownerArgs(owner),
++      consumer, 's2s', 's2s', 'loom.enroll.consume').first<Binding>()
++}
++export function consume(db: D1Database, binding: Binding, digest: string, audience: string, consumer: string, consent: boolean) {
++  const owner = { userId: binding.userId, version: binding.grantSecurityVersion!, clientId: binding.clientId, consent }
++  return db.prepare(`UPDATE naccount_loom_binding SET consumedAt=?
++    WHERE loomId=? AND grantHash=? AND consumedAt IS NULL AND grantExpiresAt>?
++    AND grantAudience=? AND grantConsumer=? AND status='active' AND bindingVersion=? AND enrollmentGeneration=? AND publicKey=?
++    AND EXISTS (${allowedOwner}) AND EXISTS (${allowedApp}) RETURNING *`)
++    .bind(Date.now(), binding.loomId, digest, Date.now(), audience, consumer, binding.bindingVersion,
++      binding.enrollmentGeneration, binding.publicKey, ...ownerArgs(owner), consumer, 's2s', 's2s', 'loom.enroll.consume').first<Binding>()
++}
++export const revoke = (db: D1Database, owner: Owner, id: string) =>
++  db.prepare(`UPDATE naccount_loom_binding SET status='revoked',bindingVersion=bindingVersion+1,
++    revokedAt=?,grantHash=NULL,grantExpiresAt=NULL WHERE loomId=? AND userId=? AND clientId=? AND status='active'
++    AND EXISTS (${allowedOwner}) RETURNING *`)
++    .bind(Date.now(), id, owner.userId, owner.clientId, ...ownerArgs(owner)).first<Binding>()
+diff --git a/server/src/router.tsx b/server/src/router.tsx
+index 6c479bedf09aa01dd35f1bf79c3cb874ad53999d..8491c72394955b9303eccfe75e1935a915e7ea08 100644
+--- a/server/src/router.tsx
++++ b/server/src/router.tsx
+@@ -12,6 +12,7 @@ import {
+ } from 'configs'
+ import { loggerUtil } from 'utils'
+ import accountRoute from 'routes/account'
++import loomEnrollmentRoute from 'routes/loomEnrollment'
+ import { timed } from 'utils/timing'
+ 
+ export const loadRouters = (app: Hono<typeConfig.Context>) => {
+@@ -24,7 +25,8 @@ export const loadRouters = (app: Hono<typeConfig.Context>) => {
+       const {
+         LOG_LEVEL: logLevel, ENVIRONMENT: environment,
+       } = env(c)
+-      const sensitiveCallback = c.req.path.startsWith('/account') || c.req.path === routeConfig.IdentityRoute.AuthorizeGitHub
++      const sensitiveCallback = c.req.path.startsWith('/account') || c.req.path.startsWith('/api/loom/') ||
++        c.req.path === routeConfig.IdentityRoute.AuthorizeGitHub
+       if (!sensitiveCallback && (logLevel === loggerUtil.LoggerLevel.Info || environment === variableConfig.DefaultEnvironment.Development)) {
+         const loggerMiddleware = logger(loggerUtil.customLogger)
+         return loggerMiddleware(
+@@ -114,6 +116,7 @@ export const loadRouters = (app: Hono<typeConfig.Context>) => {
+     otherRoute,
+   )
+   app.route('/', accountRoute)
++  app.route('/', loomEnrollmentRoute)
+ 
+   return app
+ }
+diff --git a/server/src/routes/loomEnrollment.ts b/server/src/routes/loomEnrollment.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..da5bd1dd855d0591842ac5cabe3ac041eb3e40ca
+--- /dev/null
++++ b/server/src/routes/loomEnrollment.ts
+@@ -0,0 +1,27 @@
++import { Hono } from 'hono'
++import { bodyLimit } from 'hono/body-limit'
++import { HTTPException } from 'hono/http-exception'
++import { typeConfig } from 'configs'
++import { authMiddleware } from 'middlewares'
++import * as service from 'services/loomEnrollment'
++
++const routes = new Hono<typeConfig.Context>()
++routes.onError((error, c) => {
++  const status = error instanceof HTTPException ? error.status : error instanceof SyntaxError ? 400 : 500
++  const code = error instanceof HTTPException && /^LOOM_[A-Z_]+$/.test(error.message)
++    ? error.message : status === 401 ? 'LOOM_AUTH_REQUIRED' : 'LOOM_REQUEST_FAILED'
++  return c.json({ error: code }, status)
++})
++routes.use('/api/loom/v1/*', async (c, next) => {
++  c.header('Cache-Control', 'no-store')
++  c.header('Referrer-Policy', 'no-referrer')
++  c.header('X-Content-Type-Options', 'nosniff')
++  await next()
++})
++routes.use('/api/loom/v1/*', bodyLimit({ maxSize: 4096, onError: (c) => c.json({ error: 'LOOM_REQUEST_TOO_LARGE' }, 413) }))
++routes.get('/api/loom/v1/bindings', authMiddleware.spa, service.bindings)
++routes.post('/api/loom/v1/bindings', authMiddleware.spa, service.bind)
++routes.post('/api/loom/v1/bindings/:loomId/grants', authMiddleware.spa, service.grant)
++routes.delete('/api/loom/v1/bindings/:loomId', authMiddleware.spa, service.revoke)
++routes.post('/api/loom/v1/enrollment/consume', authMiddleware.s2s, service.consume)
++export default routes
+diff --git a/server/src/services/loomEnrollment.ts b/server/src/services/loomEnrollment.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e8df0694b96ab8b4afa66c95c15a9d17722da6f
+--- /dev/null
++++ b/server/src/services/loomEnrollment.ts
+@@ -0,0 +1,92 @@
++import { Context } from 'hono'
++import { typeConfig } from 'configs'
++import { userModel } from 'models'
++import * as store from 'models/loomBinding'
++import * as wire from './loomEnrollmentProof'
++
++type Ctx = Context<typeConfig.Context>
++async function actor(c: Ctx) {
++  const cfg = wire.configuration(c.env), token = c.get('access_token_body')
++  if (!token || token.tokenType !== 'user' || token.impersonatedBy || token.azp !== cfg.client ||
++      !token.scope.split(' ').includes(wire.bindScope)) throw wire.fail(403, 'LOOM_ACTOR_DENIED')
++  const user = await userModel.getByAuthId(c.env.DB, token.sub)
++  if (!user) throw wire.fail(403, 'LOOM_ACTOR_DENIED')
++  const owner: store.Owner = { userId: user.id, version: token.securityVersion ?? 0, clientId: cfg.client, consent: cfg.consent }
++  if (!await store.ownerAllowed(c.env.DB, owner)) throw wire.fail(403, 'LOOM_ACTOR_DENIED')
++  return { cfg, owner, subject: user.authId }
++}
++const view = (binding: store.Binding) => ({
++  loomId: binding.loomId, label: binding.label, bindingVersion: binding.bindingVersion,
++  status: binding.status, createdAt: binding.createdAt, revokedAt: binding.revokedAt,
++})
++function own(binding: store.Binding | null, owner: store.Owner): asserts binding is store.Binding {
++  if (!binding || binding.userId !== owner.userId || binding.clientId !== owner.clientId) throw wire.fail(403, 'LOOM_BINDING_DENIED')
++}
++export async function bindings(c: Ctx) {
++  const { owner } = await actor(c)
++  return c.json({ bindings: (await store.list(c.env.DB, owner.userId)).map(view) })
++}
++export async function bind(c: Ctx) {
++  const { cfg, owner, subject } = await actor(c)
++  const input = wire.record(await c.req.json(), ['publicKey', 'label', 'permission', 'proof'])
++  const bytes = wire.decoded(input.publicKey, 32), publicKey = input.publicKey as string
++  if (input.permission !== 'register_only' || typeof input.label !== 'string' ||
++      !input.label.trim() || input.label !== input.label.trim() || input.label.length > 80 ||
++      /[\u0000-\u001f\u007f]/.test(input.label)) throw wire.fail(400, 'LOOM_INPUT_INVALID')
++  const proof = wire.proof(input.proof), label = input.label
++  await wire.verify(publicKey, [wire.protocol, 'bind', cfg.issuer, cfg.client, subject,
++    publicKey, label, 'register_only', proof.timestamp, proof.nonce], proof.signature)
++  const id = `loom-${await wire.hash(bytes)}`
++  const created = await store.create(c.env.DB, owner, id, publicKey, label)
++  const binding = created ?? await store.get(c.env.DB, id)
++  own(binding, owner)
++  // Never restore a revoked binding or transfer it just because the same key reappears.
++  if (binding.status !== 'active') throw wire.fail(409, 'LOOM_BINDING_REVOKED')
++  return c.json({ ...view(binding), created: !!created }, created ? 201 : 200)
++}
++export async function grant(c: Ctx) {
++  const { cfg, owner, subject } = await actor(c)
++  const input = wire.record(await c.req.json(), ['proof']), proof = wire.proof(input.proof)
++  const binding = await store.get(c.env.DB, c.req.param('loomId') ?? '')
++  own(binding, owner)
++  await wire.verify(binding.publicKey, [wire.protocol, 'grant', cfg.issuer, cfg.client,
++    subject, binding.loomId, cfg.audience, proof.timestamp, proof.nonce], proof.signature)
++  const ticket = wire.randomTicket(), expires = Date.now() + 120000
++  const issued = await store.issue(c.env.DB, owner, binding, await wire.ticketHash(ticket),
++    proof.timestamp, cfg.audience, cfg.consumer, expires)
++  if (!issued) throw wire.fail(409, 'LOOM_GRANT_UNAVAILABLE')
++  return c.json({ protocol: wire.protocol, ticket, expiresAt: expires, audience: cfg.audience,
++    enrollmentEndpoint: `${cfg.audience}/v1/loom/enroll`, loomId: binding.loomId,
++    bindingVersion: binding.bindingVersion, enrollmentGeneration: issued.enrollmentGeneration }, 201)
++}
++export async function revoke(c: Ctx) {
++  const { owner } = await actor(c), id = c.req.param('loomId') ?? ''
++  const binding = await store.get(c.env.DB, id)
++  own(binding, owner)
++  const revoked = binding.status === 'revoked' ? binding : await store.revoke(c.env.DB, owner, id)
++  if (!revoked) throw wire.fail(409, 'LOOM_BINDING_CHANGED')
++  return c.json(view(revoked))
++}
++export async function consume(c: Ctx) {
++  const cfg = wire.configuration(c.env), token = c.get('access_token_body')
++  if (!token || token.tokenType !== 'service' || token.azp !== cfg.consumer || token.impersonatedBy ||
++      !token.scope.split(' ').includes(wire.consumeScope) ||
++      !await store.appAllowed(c.env.DB, cfg.consumer, 's2s', wire.consumeScope)) throw wire.fail(403, 'LOOM_CONSUMER_DENIED')
++  const input = wire.record(await c.req.json(), ['ticket', 'signature', 'audience'])
++  if (typeof input.ticket !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(input.ticket) ||
++      input.audience !== cfg.audience) throw wire.fail(400, 'LOOM_INPUT_INVALID')
++  const digest = await wire.ticketHash(input.ticket), binding = await store.pending(c.env.DB, digest)
++  if (!binding || binding.clientId !== cfg.client || binding.status !== 'active' ||
++      !binding.grantExpiresAt || binding.grantExpiresAt <= Date.now() || binding.consumedAt !== null ||
++      binding.grantAudience !== cfg.audience || binding.grantConsumer !== cfg.consumer) throw wire.fail(409, 'LOOM_GRANT_UNAVAILABLE')
++  await wire.verify(binding.publicKey, [wire.protocol, 'consume', cfg.issuer, cfg.audience, input.ticket], input.signature)
++  const consumed = await store.consume(c.env.DB, binding, digest, cfg.audience, cfg.consumer, cfg.consent)
++  if (!consumed) throw wire.fail(409, 'LOOM_GRANT_UNAVAILABLE')
++  // The subject is read through the same immutable user ID, never supplied by the caller.
++  const user = await userModel.getById(c.env.DB, consumed.userId)
++  if (!user) throw wire.fail(409, 'LOOM_GRANT_UNAVAILABLE')
++  return c.json({ protocol: wire.protocol, issuer: cfg.issuer, subject: user.authId, audience: cfg.audience,
++    loomId: consumed.loomId, publicKey: consumed.publicKey, label: consumed.label,
++    bindingVersion: consumed.bindingVersion, enrollmentGeneration: consumed.enrollmentGeneration,
++    verifiedAt: consumed.consumedAt, expiresAt: consumed.grantExpiresAt })
++}
+diff --git a/server/src/services/loomEnrollmentProof.ts b/server/src/services/loomEnrollmentProof.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d190f025c6fbd3a1f1d4460d6f0549b4baf34e45
+--- /dev/null
++++ b/server/src/services/loomEnrollmentProof.ts
+@@ -0,0 +1,59 @@
++import { HTTPException } from 'hono/http-exception'
++import { typeConfig } from 'configs'
++
++export const protocol = 'loom.enrollment.v1'
++export const bindScope = 'loom.bind'
++export const consumeScope = 'loom.enroll.consume'
++export const fail = (status: 400 | 403 | 409 | 503, code: string): HTTPException =>
++  new HTTPException(status, { message: code })
++const encoder = new TextEncoder()
++export const encoded = (value: unknown) => encoder.encode(JSON.stringify(value))
++export const base64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes))
++export const randomTicket = () => base64(crypto.getRandomValues(new Uint8Array(32)))
++  .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
++export const hash = async (bytes: Uint8Array) => Array.from(
++  new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
++  (byte) => byte.toString(16).padStart(2, '0'),
++).join('')
++export const ticketHash = (ticket: string) => hash(encoder.encode(ticket))
++
++export function record(value: unknown, keys: string[]): Record<string, unknown> {
++  if (!value || typeof value !== 'object' || Array.isArray(value) ||
++      Object.keys(value).some((key) => !keys.includes(key))) throw fail(400, 'LOOM_INPUT_INVALID')
++  return value as Record<string, unknown>
++}
++export function decoded(value: unknown, length: number): Uint8Array {
++  if (typeof value !== 'string' || value.length !== 4 * Math.ceil(length / 3)) throw fail(400, 'LOOM_INPUT_INVALID')
++  try {
++    const bytes = Uint8Array.from(atob(value), (char) => char.charCodeAt(0))
++    if (bytes.length !== length || base64(bytes) !== value) throw fail(400, 'LOOM_INPUT_INVALID')
++    return bytes
++  } catch { throw fail(400, 'LOOM_INPUT_INVALID') }
++}
++export function configuration(env: typeConfig.Bindings): {
++  client: string; consumer: string; audience: string; issuer: string; consent: boolean;
++} {
++  if (env.PG_CONNECTION_STRING) throw fail(503, 'LOOM_STORAGE_UNSUPPORTED')
++  const { NACCOUNT_LOOM_CLIENT_ID: client, NACCOUNT_ORCH_CLIENT_ID: consumer, NACCOUNT_ORCH_ORIGIN: audience } = env
++  let url: URL, issuer: URL
++  try { url = new URL(audience!); issuer = new URL(env.AUTH_SERVER_URL) } catch { throw fail(503, 'LOOM_NOT_CONFIGURED') }
++  if (!client || !consumer || !audience || client === consumer || url.origin !== audience || url.protocol !== 'https:' ||
++      issuer.origin !== env.AUTH_SERVER_URL || issuer.protocol !== 'https:') throw fail(503, 'LOOM_NOT_CONFIGURED')
++  return { client, consumer, audience, issuer: issuer.origin, consent: !!env.ENABLE_USER_APP_CONSENT }
++}
++export function proof(value: unknown) {
++  const input = record(value, ['timestamp', 'nonce', 'signature'])
++  if (!Number.isSafeInteger(input.timestamp) || Math.abs(Date.now() - Number(input.timestamp)) > 60000 ||
++      typeof input.nonce !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(input.nonce)) throw fail(400, 'LOOM_PROOF_INVALID')
++  decoded(input.signature, 64)
++  return { timestamp: Number(input.timestamp), nonce: input.nonce, signature: input.signature as string }
++}
++export async function verify(publicKey: string, message: unknown, signature: unknown) {
++  const keyBytes = decoded(publicKey, 32), signatureBytes = decoded(signature, 64)
++  // Reject the identity/zero encoding in addition to the runtime's Ed25519 validation.
++  if (keyBytes.every((byte, index) => index === 0 ? byte <= 1 : byte === 0)) throw fail(403, 'LOOM_PROOF_INVALID')
++  try {
++    const key = await crypto.subtle.importKey('raw', keyBytes, 'Ed25519', false, ['verify'])
++    if (!await crypto.subtle.verify('Ed25519', key, signatureBytes, encoded(message))) throw fail(403, 'LOOM_PROOF_INVALID')
++  } catch { throw fail(403, 'LOOM_PROOF_INVALID') }
++}
+diff --git a/server/src/tests/loomEnrollment.ts b/server/src/tests/loomEnrollment.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8e93662e132ff2617f8d3672223bb9cf4553642
+--- /dev/null
++++ b/server/src/tests/loomEnrollment.ts
+@@ -0,0 +1,93 @@
++import { generateKeyPairSync, createHash } from 'node:crypto'
++import { Context } from 'hono'
++import { expect, vi } from 'vitest'
++import { migrate, mock } from 'tests/mock'
++import { adapterConfig, typeConfig } from 'configs'
++import { jwtService } from 'services'
++import routes from 'routes/loomEnrollment'
++import app from 'index'
++
++// Fresh, synthetic issuer signing material; never reads development/production key files.
++const rsa = generateKeyPairSync('rsa', {
++  modulusLength: 2048,
++  publicKeyEncoding: { type: 'spki', format: 'pem' },
++  privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
++})
++const issuer = 'https://auth.example.test', audience = 'https://orch.example.test'
++export async function fixture() {
++  vi.stubEnv('AUTH_SERVER_URL', issuer)
++  const db = await migrate()
++  db.exec(`INSERT INTO user(authId,email,otpSecret) VALUES('owner-a','a@example.test',''),('owner-b','b@example.test','');
++    INSERT INTO app(name,type,clientId,secret) VALUES('Loom fixture','spa','loom-fixture',''),('Orch fixture','s2s','orch-fixture','fixture-secret');
++    INSERT INTO app_scope(appId,scopeId) SELECT a.id,s.id FROM app a CROSS JOIN scope s
++      WHERE (a.clientId='loom-fixture' AND s.name='loom.bind') OR (a.clientId='orch-fixture' AND s.name='loom.enroll.consume');
++    INSERT INTO user_app_consent(userId,appId,scopes)
++      SELECT u.id,a.id,'["loom.bind"]' FROM user u CROSS JOIN app a WHERE a.clientId='loom-fixture';`)
++  const mocked = mock(db)
++  const env = { ...process.env, ...mocked, AUTH_SERVER_URL: issuer, NACCOUNT_LOOM_CLIENT_ID: 'loom-fixture',
++    NACCOUNT_ORCH_CLIENT_ID: 'orch-fixture', NACCOUNT_ORCH_ORIGIN: audience,
++    ENABLE_USER_APP_CONSENT: true, PG_CONNECTION_STRING: '',
++    KV: { ...mocked.KV, get: async (key: string) => {
++      if (key === adapterConfig.BaseKVKey.JwtPublicSecret) return rsa.publicKey
++      if (key === adapterConfig.BaseKVKey.JwtPrivateSecret) return rsa.privateKey
++      return null
++    } },
++  } as unknown as typeConfig.Bindings
++  const token = (values: object = {}) => {
++    const now = Math.floor(Date.now() / 1000)
++    return jwtService.signWithKid(new Context(new Request(issuer), { env }), {
++      sub: 'owner-a', azp: 'loom-fixture', iss: issuer, scope: 'loom.bind', tokenType: 'user',
++      securityVersion: 0, iat: now, exp: now + 300, ...values,
++    })
++  }
++  const userToken = await token(), serviceToken = await token({
++    sub: 'orch-fixture', azp: 'orch-fixture', scope: 'loom.enroll.consume', tokenType: 'service',
++  })
++  const key = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']) as CryptoKeyPair
++  const raw = new Uint8Array(await crypto.subtle.exportKey('raw', key.publicKey))
++  const publicKey = Buffer.from(raw).toString('base64')
++  const loomId = 'loom-' + createHash('sha256').update(raw).digest('hex')
++  const sign = async (payload: unknown) => Buffer.from(await crypto.subtle.sign(
++    'Ed25519', key.privateKey, new TextEncoder().encode(JSON.stringify(payload)),
++  )).toString('base64')
++  let lastTime = 0
++  const proof = async (prefix: unknown[]) => {
++    const timestamp = Math.max(Date.now(), lastTime + 1)
++    lastTime = timestamp
++    const nonce = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')
++    return { timestamp, nonce, signature: await sign([...prefix, timestamp, nonce]) }
++  }
++  const bindInput = async (subject = 'owner-a', label = '同名 Loom') => ({
++    publicKey, label, permission: 'register_only',
++    proof: await proof(['loom.enrollment.v1', 'bind', issuer, 'loom-fixture', subject, publicKey, label, 'register_only']),
++  })
++  const call = (path: string, body?: unknown, bearer = userToken, method = 'POST') =>
++    routes.request('/api/loom/v1/' + path, { method, headers: {
++      ...(bearer ? { Authorization: 'Bearer ' + bearer } : {}), 'Content-Type': 'application/json',
++    }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }, env)
++  const bind = async () => {
++    const response = await call('bindings', await bindInput())
++    expect(response.status, await response.clone().text()).toBe(201)
++    return response.json() as Promise<any>
++  }
++  const grantInput = async () => ({
++    proof: await proof(['loom.enrollment.v1', 'grant', issuer, 'loom-fixture', 'owner-a', loomId, audience]),
++  })
++  const grant = async () => {
++    const response = await call(`bindings/${loomId}/grants`, await grantInput())
++    expect(response.status, await response.clone().text()).toBe(201)
++    return response.json() as Promise<any>
++  }
++  const consumeInput = async (ticket: string) => ({
++    ticket, audience, signature: await sign(['loom.enrollment.v1', 'consume', issuer, audience, ticket]),
++  })
++  const consume = async (ticket: string) => call('enrollment/consume', await consumeInput(ticket), serviceToken)
++  const actualServiceToken = () => app.request('/oauth2/v1/token', {
++    method: 'POST', headers: { Authorization: 'Basic ' + btoa('orch-fixture:fixture-secret'),
++      'Content-Type': 'application/x-www-form-urlencoded' },
++    body: new URLSearchParams({ grant_type: 'client_credentials', client_id: 'orch-fixture', scope: 'loom.enroll.consume' }),
++  }, env)
++  return { db, env, issuer, audience, token, userToken, serviceToken, publicKey, loomId,
++    sign, proof, bindInput, grantInput, consumeInput, call, bind, grant, consume, actualServiceToken }
++}
++export type Fixture = Awaited<ReturnType<typeof fixture>>
