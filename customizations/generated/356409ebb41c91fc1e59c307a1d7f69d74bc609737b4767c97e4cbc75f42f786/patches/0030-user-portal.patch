@@ -1,0 +1,593 @@
+From c8948c38b19967aa45889ecaed7a2a952dcba114 Mon Sep 17 00:00:00 2001
+From: aiaimimi0920 <153103332+aiaimimi0920@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 06:31:20 +0800
+Subject: [PATCH] fix(account): respect GitHub rate limits and allow one fresh
+ authorization within the verified session
+
+NAccount-Patch-Topic: user-portal
+---
+ .../__tests__/normal/account-social.test.ts   | 91 ++++++++++++++++++-
+ server/src/pages/account/Account.test.tsx     |  1 +
+ server/src/pages/account/Account.tsx          |  4 +-
+ .../src/pages/account/SocialAccounts.test.tsx | 20 ++++
+ server/src/pages/account/SocialAccounts.tsx   | 60 ++++++++++--
+ server/src/pages/account/auth.ts              |  5 +-
+ server/src/pages/account/i18n.ts              | 10 ++
+ server/src/services/accountSocial.ts          | 52 ++++++++---
+ server/src/services/githubBackoff.ts          | 78 ++++++++++++++++
+ server/src/services/socialReauth.ts           | 11 ++-
+ 10 files changed, 304 insertions(+), 28 deletions(-)
+ create mode 100644 server/src/services/githubBackoff.ts
+
+diff --git a/server/src/__tests__/normal/account-social.test.ts b/server/src/__tests__/normal/account-social.test.ts
+index 77a1aa9461d8a20d146a306231eb303bf15b0bf6..bfd07afd7f71dc7cce4a686f02fc6f69178ce2a5 100644
+--- a/server/src/__tests__/normal/account-social.test.ts
++++ b/server/src/__tests__/normal/account-social.test.ts
+@@ -6,6 +6,7 @@ import { typeConfig } from 'configs'
+ import { cryptoUtil } from 'utils'
+ import { jwtService, userService, emailService, smsService } from 'services'
+ import * as social from 'services/accountSocial'
++import { githubLimit } from 'services/githubBackoff'
+ import * as identity from 'models/socialIdentity'
+ import account from 'routes/account'
+ 
+@@ -13,10 +14,12 @@ let db: Database
+ let env: typeConfig.Bindings
+ let app: Hono<typeConfig.Context>
+ let passwordHash: string
++let browserSessionId: string | undefined
+ const password = 'Synthetic-Test-Only-493!'
+ const providerFetch = vi.fn()
+ 
+ beforeEach(async () => {
++  browserSessionId = undefined
+   db = await migrate()
+   passwordHash = await cryptoUtil.bcryptText(password)
+   db.prepare('INSERT INTO user(authId,email,password,emailVerified,otpSecret) VALUES(?,?,?,?,?)').run('owner', 'owner@example.test', passwordHash, 1, 'test-otp')
+@@ -30,7 +33,7 @@ beforeEach(async () => {
+   vi.spyOn(jwtService, 'getAccessTokenBody').mockImplementation(async (_c, token) => {
+     if (!['owner', 'other', 'admin-client', 'no-profile'].includes(token)) throw new Error('Invalid fixture token')
+     return { sub: token === 'other' ? 'other' : 'owner', azp: token === 'admin-client' ? 'administrator-client' : 'naccount-user-portal',
+-      scope: token === 'no-profile' ? 'openid' : 'openid profile', iss: env.AUTH_SERVER_URL } as typeConfig.AccessTokenBody
++      scope: token === 'no-profile' ? 'openid' : 'openid profile', iss: env.AUTH_SERVER_URL, browserSessionId } as typeConfig.AccessTokenBody
+   })
+   vi.spyOn(jwtService, 'verifyGoogleCredential').mockResolvedValue({ id: 'google-subject', email: 'different-provider-email@example.test', emailVerified: true, firstName: 'External', lastName: '' })
+   providerFetch.mockReset()
+@@ -113,6 +116,8 @@ describe('self-service social identities (D1)', () => {
+     expect(await login.json()).toMatchObject({ authId: 'owner', email: 'owner@example.test' })
+     const tokenBody = new URLSearchParams(providerFetch.mock.calls[0][1].body)
+     expect(tokenBody.get('redirect_uri')).toBe(value.callback)
++    expect(tokenBody.get('grant_type')).toBe(provider === 'Google' ? 'authorization_code' : null)
++    if (provider === 'GitHub') expect(providerFetch.mock.calls[0][1].headers['User-Agent']).toBe('test-app')
+     expect(tokenBody.get('code_verifier')).toHaveLength(64)
+     expect(tokenBody.get('code_verifier')).not.toBe(value.url.searchParams.get('code_challenge'))
+     if (provider === 'Google') expect(jwtService.verifyGoogleCredential).toHaveBeenCalledWith('google-test', 'signed-test-token', value.url.searchParams.get('nonce'))
+@@ -213,3 +218,87 @@ describe('self-service social identities (D1)', () => {
+     expect(db.prepare('SELECT count(*) AS count FROM naccount_link_request').get()).toEqual({ count: 0 })
+   })
+ })
++
++describe('GitHub backoff', () => {
++  const path = '/account/api/social/start'
++  const resume = (cookie: string, token = 'owner') => app.request(path, { method: 'POST',
++    headers: { Cookie: cookie, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
++    body: JSON.stringify({ provider: 'GitHub', resume: true }),
++  }, env)
++  const cookieOf = (response: Response, name: string) => response.headers.getSetCookie().find(v => v.startsWith(name + '='))!.split(';')[0]
++  const pause = async (delay = '60') => {
++    browserSessionId = crypto.randomUUID()
++    db.prepare(`INSERT INTO naccount_browser_session VALUES(?,1,0,'','',unixepoch(),unixepoch()+3600,NULL)`).run(browserSessionId)
++    const original = await start('GitHub')
++    const deadline = db.prepare('SELECT expiresAt FROM naccount_link_request').get()
++    providerFetch.mockResolvedValueOnce(new Response('private', { status: 429, headers: { 'Retry-After': delay } }))
++    const result = await finish(original)
++    expect(result.headers.get('location')).toBe('/account?link_result=github_limited')
++    expect(result.headers.getSetCookie().some(s => s.startsWith('__Host-naccount-github-wait=') && s.includes('HttpOnly') && s.includes('Secure'))).toBe(true)
++    expect((await finish(original)).headers.get('location')).toBe('/account?link_result=failed')
++    expect(providerFetch).toHaveBeenCalledTimes(1)
++    expect(await identity.list(env.DB, 1)).toEqual([])
++    const cookie = cookieOf(result, '__Host-naccount-github-wait')
++    const status = await app.request('/account/api/social', { headers: { Cookie: cookie, Authorization: 'Bearer owner' } }, env)
++    const { githubRetry } = await status.json() as { githubRetry: { delay: number; remaining: number } }
++    expect(githubRetry.delay).toBeGreaterThan(0)
++    expect(githubRetry.delay).toBeLessThanOrEqual(Number(delay) * 1000)
++    expect((await resume(cookie)).status).toBe(429)
++    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + (Number(delay) + 1) * 1000)
++    return { original, cookie, deadline, githubRetry }
++  }
++  const next = async (response: Response) => {
++    const url = new URL((await response.json() as { authorizeUrl: string }).authorizeUrl)
++    return { url, callback: url.searchParams.get('redirect_uri')!, state: url.searchParams.get('state')!, cookie: cookieOf(response, '__Host-naccount-link-github') }
++  }
++  it('permits one explicit fresh authorization, never the old code, with no extension of MFA', async () => {
++    const { original, cookie, deadline, githubRetry } = await pause()
++    expect(githubRetry.remaining).toBeGreaterThan(githubRetry.delay)
++    expect((await resume(cookie, 'other')).ok).toBe(false)
++    expect((await resume(cookie + 'x')).ok).toBe(false)
++    const responses = await Promise.all([resume(cookie), resume(cookie)])
++    expect(responses.filter(r => r.ok)).toHaveLength(1)
++    const fresh = await next(responses.find(r => r.ok)!)
++    expect(fresh.state).not.toBe(original.state)
++    expect(fresh.cookie).not.toBe(original.cookie)
++    expect(fresh.url.searchParams.get('code_challenge')).not.toBe(original.url.searchParams.get('code_challenge'))
++    expect(db.prepare('SELECT expiresAt FROM naccount_link_request').get()).toEqual(deadline)
++    expect(providerFetch).toHaveBeenCalledTimes(1)
++    const linked = await app.request(`${fresh.callback}?state=${fresh.state}&code=fresh-code`, { headers: { Cookie: fresh.cookie } }, env)
++    expect(linked.headers.get('location')).toBe('/account?link_result=success')
++    expect(new URLSearchParams(providerFetch.mock.calls[1][1].body).get('code')).toBe('fresh-code')
++    expect(await identity.list(env.DB, 1)).toHaveLength(1)
++  })
++  it.each(['revoked', 'mfa', 'expired', 'password', 'securityVersion'])('refuses a %s continuation', async kind => {
++    const { cookie } = await pause()
++    if (kind === 'revoked') db.prepare('UPDATE naccount_browser_session SET revokedAt=unixepoch()').run()
++    if (kind === 'mfa') db.prepare("UPDATE user SET otpSecret='different'").run()
++    if (kind === 'expired') db.prepare('UPDATE naccount_link_request SET expiresAt=0').run()
++    if (kind === 'password') db.prepare("UPDATE user SET password='different'").run()
++    if (kind === 'securityVersion') db.prepare('UPDATE user SET securityVersion=securityVersion+1').run()
++    expect((await resume(cookie)).ok).toBe(false)
++    expect(providerFetch).toHaveBeenCalledTimes(1)
++  })
++  it('does not issue a second continuation after another limit or retain a bearer token', async () => {
++    const { cookie } = await pause()
++    const fresh = await next(await resume(cookie))
++    providerFetch.mockResolvedValueOnce(Response.json({ access_token: 'fixture-token' }))
++      .mockResolvedValueOnce(new Response(null, { status: 403, headers: { 'X-RateLimit-Remaining': '0' } }))
++    expect((await finish(fresh)).headers.get('location')).toBe('/account?link_result=github_limited')
++    expect(db.prepare('SELECT * FROM naccount_link_request').get()).toBeUndefined()
++    expect(providerFetch).toHaveBeenCalledTimes(3)
++  })
++  it('does not offer a continuation beyond the original verification window', async () => {
++    const { cookie, githubRetry } = await pause('400')
++    expect(githubRetry.remaining).toBe(0)
++    expect((await resume(cookie)).ok).toBe(false)
++  })
++  it('distinguishes normal denial from throttling and respects GitHub reset times', () => {
++    const limit = (status: number, headers = {}) => githubLimit(new Response(null, { status, headers }))?.seconds
++    expect(limit(403)).toBeUndefined()
++    expect(limit(429)).toBe(60)
++    expect(limit(429, { 'Retry-After': 'garbage' })).toBe(60)
++    expect(limit(429, { 'Retry-After': new Date(Date.now() + 90000).toUTCString() })).toBeGreaterThanOrEqual(89)
++    expect(limit(403, { 'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': String(Math.ceil(Date.now() / 1000) + 300), 'Retry-After': '60' })).toBeGreaterThanOrEqual(300)
++  })
++})
+diff --git a/server/src/pages/account/Account.test.tsx b/server/src/pages/account/Account.test.tsx
+index e282d9536b564a7b23674d2cf13802bd87530ffc..fd3ccbcf08ea17f6375b2382691dada068c0600b 100644
+--- a/server/src/pages/account/Account.test.tsx
++++ b/server/src/pages/account/Account.test.tsx
+@@ -39,6 +39,7 @@ afterEach(async () => {
+ describe('ordinary-user account center', () => {
+   it.each([
+     ['provider', '未能确认第三方账号身份'], ['cancelled', '授权已取消'], ['failed', '绑定未完成'],
++    ['github_limited', 'GitHub 暂时限制了授权请求'],
+   ])('explains %s without claiming ownership or replaying authorization', async (result, message) => {
+     window.history.replaceState(null, '', '/account?link_result=' + result + '#profile')
+     vi.mocked(auth.restore).mockResolvedValue('access')
+diff --git a/server/src/pages/account/Account.tsx b/server/src/pages/account/Account.tsx
+index e4250ac55e7e797e8e25af609ca783ee6308f7b3..d41f2116c2aecf6c900a940b253b8623acce5b10 100644
+--- a/server/src/pages/account/Account.tsx
++++ b/server/src/pages/account/Account.tsx
+@@ -35,7 +35,7 @@ export default function Account({ initialConfig }: { initialConfig?: Promise<aut
+   const [accessToken, setAccessToken] = useState<string | null>(null)
+   const [busy, setBusy] = useState(true)
+   const [error, setError] = useState('')
+-  const [linkError, setLinkError] = useState<'failed' | 'provider' | 'cancelled' | null>(null)
++  const [linkError, setLinkError] = useState<keyof typeof t.linkErrors | null>(null)
+   const { notices, setNotice } = useNotices(t.dismiss)
+   const [attempt, setAttempt] = useState(0)
+   const [section, setSection] = useState(auth.portalSection)
+@@ -81,7 +81,7 @@ export default function Account({ initialConfig }: { initialConfig?: Promise<aut
+         if (cancelled) return
+         const nextUser = token ? await auth.profile(nextConfig, token) : null
+         if (!cancelled) {
+-          setLinkError(nextUser && (result === 'failed' || result === 'provider' || result === 'cancelled') ? result : null)
++          setLinkError(nextUser && (result === 'failed' || result === 'provider' || result === 'cancelled' || result === 'github_limited') ? result : null)
+           setAccessToken(token); setUser(forSection(nextUser))
+         }
+       } catch (cause) {
+diff --git a/server/src/pages/account/SocialAccounts.test.tsx b/server/src/pages/account/SocialAccounts.test.tsx
+index 0566e72acc56ea41a2eea024f355299cc59f3ed1..4c4d6f677342202f0f862466bef901fbaa4f3003 100644
+--- a/server/src/pages/account/SocialAccounts.test.tsx
++++ b/server/src/pages/account/SocialAccounts.test.tsx
+@@ -35,6 +35,26 @@ describe('social account management', () => {
+     await waitFor(() => expect(container.textContent).toContain('first-render-only'))
+     expect(request).not.toHaveBeenCalled()
+   })
++  it('waits for an explicit click and falls back to normal binding if the continuation expired', async () => {
++    const status = { ...initialStatus, providers: initialStatus.providers.map(entry => ({ ...entry, bound: false })),
++      githubRetry: { delay: 350, remaining: 30000 } }
++    render(<SocialAccounts accessToken='token' initialStatus={status} />, container)
++    const resume = () => getByRole(container, 'button', { name: '继续绑定 GitHub' }) as HTMLButtonElement
++    await waitFor(() => expect(resume().disabled).toBe(true))
++    expect(container.textContent).toContain('可重试时间')
++    expect((getByRole(container, 'button', { name: '绑定 Google' }) as HTMLButtonElement).disabled).toBe(false)
++    await waitFor(() => expect(resume().disabled).toBe(false))
++    expect(request).not.toHaveBeenCalled()
++    vi.mocked(request).mockRejectedValueOnce(new Error('expired'))
++    fireEvent.click(resume())
++    await waitFor(() => expect(getByRole(container, 'alert').textContent).toContain('重新发起绑定'))
++    expect(request).toHaveBeenCalledTimes(1)
++    expect(request).toHaveBeenCalledWith('/account/api/social/start', expect.objectContaining({
++      body: JSON.stringify({ provider: 'GitHub', resume: true }), method: 'POST',
++    }))
++    fireEvent.click(getByRole(container, 'button', { name: '绑定 GitHub' }))
++    await waitFor(() => expect(getByLabelText(container, '确认当前密码')).toBeTruthy())
++  })
+   it('fetches fresh status when revisiting the profile rather than retaining its initial seed', async () => {
+     render(<SocialAccounts accessToken='token' initialStatus={initialStatus} />, container)
+     await waitFor(() => expect(container.textContent).toContain('first-render-only'))
+diff --git a/server/src/pages/account/SocialAccounts.tsx b/server/src/pages/account/SocialAccounts.tsx
+index 04976ceef31a9a77339980cc90c7bd0cab326ecc..f4735c6ff499af7cb5e378e7bb9c98df3f3b672c 100644
+--- a/server/src/pages/account/SocialAccounts.tsx
++++ b/server/src/pages/account/SocialAccounts.tsx
+@@ -6,6 +6,28 @@ import { PortalLocale, portalText } from './i18n'
+ 
+ type Challenge = { challenge: string; required: ('currentEmailCode' | 'currentSmsCode')[]; expiresAt: number }
+ 
++function useGithubRetry(retry: SocialStatus['githubRetry']) {
++  const [until, setUntil] = useState<{ wait?: number; resume?: number }>({})
++  useLayoutEffect(() => {
++    if (!retry) { setUntil({}); return }
++    const { delay, remaining } = retry
++    const now = Date.now()
++    setUntil({ wait: delay > 0 ? now + delay : undefined, resume: remaining > delay ? now + remaining : undefined })
++    const ready = delay > 0 ? setTimeout(() => setUntil(current => ({ ...current, wait: undefined })), delay) : undefined
++    const expiry = remaining > delay ? setTimeout(() => setUntil({}), remaining) : undefined
++    return () => { clearTimeout(ready); clearTimeout(expiry) }
++  }, [retry])
++  return until
++}
++
++function authorize(provider: SocialProvider['provider'], target?: string) {
++  const url = new URL(target ?? '')
++  if (url.protocol !== 'https:' || url.username || url.password || url.port ||
++    url.hostname !== (provider === 'Google' ? 'accounts.google.com' : 'github.com') ||
++    (provider === 'GitHub' && url.pathname !== '/login/oauth/authorize')) throw new Error('Invalid provider URL')
++  window.location.assign(url.href)
++}
++
+ export default function SocialAccounts({ accessToken, initialStatus, locale = 'zh' }: {
+   accessToken: string; initialStatus?: SocialStatus; locale?: PortalLocale;
+ }) {
+@@ -21,6 +43,22 @@ export default function SocialAccounts({ accessToken, initialStatus, locale = 'z
+   const [error, setError] = useState('')
+   const [attempt, setAttempt] = useState(0)
+   const headers = { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/json' }
++  const retry = useGithubRetry(status?.githubRetry)
++  const clock = (ms: number) => new Date(ms).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en')
++  const resume = async () => {
++    if (busy || submitting.current || retry.wait || !retry.resume) return
++    submitting.current = true
++    setBusy(true); setError('')
++    try {
++      const result = await request<{ authorizeUrl: string }>('/account/api/social/start', {
++        method: 'POST', headers, body: JSON.stringify({ provider: 'GitHub', resume: true }),
++      })
++      authorize('GitHub', result.authorizeUrl)
++    } catch {
++      setStatus(current => current && { ...current, githubRetry: undefined })
++      setError(t.restart)
++    } finally { submitting.current = false; setBusy(false) }
++  }
+   useLayoutEffect(() => {
+     if (attempt === 0 && initialStatus) {
+       setStatus(initialStatus); setBusy(false); setError('')
+@@ -60,10 +98,7 @@ export default function SocialAccounts({ accessToken, initialStatus, locale = 'z
+         if (result.success !== true) throw new Error('Unconfirmed unlink')
+         close(); setAttempt(attempt + 1); return
+       }
+-      const url = new URL(result.authorizeUrl ?? '')
+-      if (url.protocol !== 'https:' || url.username || url.password || url.port ||
+-        url.hostname !== (selected.provider === 'Google' ? 'accounts.google.com' : 'github.com')) throw new Error('Invalid provider URL')
+-      window.location.assign(url.href)
++      authorize(selected.provider, result.authorizeUrl)
+     } catch { setError(challenge || status?.otpRequired ? security.genericError : t.actionFailed) }
+     finally { submitting.current = false; setBusy(false) }
+   }
+@@ -74,12 +109,21 @@ export default function SocialAccounts({ accessToken, initialStatus, locale = 'z
+   return <div aria-label={t.aria}>
+     {busy && !status && <p class='load-status' role='status'>{t.loading}</p>}
+     {error && !selected && <div class='error-inline' role='alert'><p>{error}</p><button class='btn' disabled={busy} onClick={() => setAttempt(attempt + 1)}>{t.retryBtn}</button></div>}
+-    {status?.providers.map((entry) => <div class='binding-row' key={entry.provider}><div class='binding-value'><Icon name={entry.provider} />
++    {status?.providers.map((entry) => {
++      const pending = entry.provider === 'GitHub' && !entry.bound && !entry.primary && entry.available && status.canManage
++      const waiting = pending && retry.wait
++      const continuing = pending && retry.resume
++      const label = entry.bound ? t.unlink : continuing ? t.resume : t.bind
++      return <div class='binding-row' key={entry.provider}><div class='binding-value'><Icon name={entry.provider} />
+       <div><strong>{entry.provider}</strong><span class='muted'>{entry.primary ? t.primary : entry.bound ? entry.label || t.bound
++        : waiting ? t.retryAfter + clock(waiting) : continuing ? t.resumeUntil + clock(continuing)
+         : !entry.available ? t.unconfigured : status.blockedBy === 'email' ? t.emailFirst : !status.canManage ? t.localOnly : t.unbound}</span></div></div>
+-      {!entry.primary && <button class={'btn' + (entry.bound ? ' danger' : '')} aria-label={(entry.bound ? t.unlink : t.bind) + ' ' + entry.provider}
+-        disabled={busy || !status.canManage || (!entry.bound && !entry.available)} onClick={() => { setError(''); setPassword(''); setSelected(entry) }}>{entry.bound ? t.unlink : t.bind}</button>}
+-    </div>)}
++      {!entry.primary && <button class={'btn' + (entry.bound ? ' danger' : '')} aria-label={label + ' ' + entry.provider}
++        disabled={busy || !!waiting || !status.canManage || (!entry.bound && !entry.available)} onClick={() => {
++          if (continuing) { void resume(); return }
++          setError(''); setPassword(''); setSelected(entry)
++        }}>{label}</button>}
++    </div>})}
+     {selected && <Dialog title={(selected.bound ? t.unlink : t.bind) + ' ' + selected.provider} locale={locale} onClose={close} busy={busy} danger={selected.bound}>
+       <form ref={form} onSubmit={(event) => { event.preventDefault(); void act() }}>
+         {selected.bound && <p class='danger-warning'>{t.unlinkWarnPrefix}{selected.provider}{t.unlinkWarnSuffix}</p>}
+diff --git a/server/src/pages/account/auth.ts b/server/src/pages/account/auth.ts
+index 123e05e2d1943d4bcc8ca2859d7cb7b19da570ef..3f635f37acb1d710e34d5682100b998275f611a9 100644
+--- a/server/src/pages/account/auth.ts
++++ b/server/src/pages/account/auth.ts
+@@ -12,7 +12,10 @@ export interface PortalConfig {
+ export interface SocialProvider {
+   provider: 'Google' | 'GitHub'; available: boolean; bound: boolean; primary: boolean; label: string | null;
+ }
+-export interface SocialStatus { canManage: boolean; blockedBy?: 'email' | 'localAccount'; otpRequired?: boolean; providers: SocialProvider[] }
++export interface SocialStatus {
++  canManage: boolean; blockedBy?: 'email' | 'localAccount'; otpRequired?: boolean; providers: SocialProvider[];
++  githubRetry?: { delay: number; remaining: number };
++}
+ 
+ export interface PortalApp {
+   clientId: string;
+diff --git a/server/src/pages/account/i18n.ts b/server/src/pages/account/i18n.ts
+index b1913863eb51a8b8efeec5743a90cd2585928ae9..01a387de737ae07d9d78b84c08eeea80c232d1ba 100644
+--- a/server/src/pages/account/i18n.ts
++++ b/server/src/pages/account/i18n.ts
+@@ -129,6 +129,7 @@ export const portalText = {
+     linkErrors: {
+       failed: '绑定未完成。请检查当前绑定状态，再重新发起授权。',
+       provider: '未能确认第三方账号身份。请稍后重新绑定；如果仍然失败，请联系客服。',
++      github_limited: 'GitHub 暂时限制了授权请求，本次未绑定。请在社交账号中查看可重试时间。',
+       cancelled: '授权已取消。需要绑定时，请重新发起授权。',
+     },
+     errors: {
+@@ -186,6 +187,10 @@ export const portalText = {
+       cancel: '取消',
+       confirmUnlink: '确认解绑',
+       continueAuth: '继续授权',
++      retryAfter: '可重试时间：',
++      resume: '继续绑定',
++      resumeUntil: '可免重复验证至 ',
++      restart: '无法继续上次授权，请重新发起绑定。',
+       actionFailed: '操作未完成。请检查当前密码、邮箱验证状态和账号绑定状态后重试。',
+     },
+     security: {
+@@ -365,6 +370,7 @@ export const portalText = {
+     linkErrors: {
+       failed: 'Linking did not finish. Check your linked accounts before trying again.',
+       provider: 'We could not verify the provider account. Try linking again later or contact support if this continues.',
++      github_limited: 'GitHub temporarily limited authorization requests. Your account was not linked. Check Social accounts for when to try again.',
+       cancelled: 'Authorization cancelled. Start again when you are ready to link your account.',
+     },
+     errors: {
+@@ -422,6 +428,10 @@ export const portalText = {
+       cancel: 'Cancel',
+       confirmUnlink: 'Confirm unlink',
+       continueAuth: 'Continue',
++      retryAfter: 'Try again at ',
++      resume: 'Resume linking',
++      resumeUntil: 'No repeat verification until ',
++      restart: 'Unable to resume authorization. Start linking again.',
+       actionFailed: 'Operation failed. Please verify your password and email status.',
+     },
+     security: {
+diff --git a/server/src/services/accountSocial.ts b/server/src/services/accountSocial.ts
+index f42b91355e91b32dfc40eb27dc8f6ddc939ff3ce..a101c3890167641a667f99ef940efb6f67eab002 100644
+--- a/server/src/services/accountSocial.ts
++++ b/server/src/services/accountSocial.ts
+@@ -6,7 +6,8 @@ import * as identity from 'models/socialIdentity'
+ import { jwtService } from 'services'
+ import { actorWithApp, digest, portalClient } from './accountActor'
+ import { capabilities } from './accountSecurity'
+-import { confirmSocial } from './socialReauth'
++import { confirmSocial, socialBinding } from './socialReauth'
++import { GithubLimit, githubLimit, githubStatus, githubWait, pauseGithub, resumeGithub, retryPrefix } from './githubBackoff'
+ import { requireActive } from './browserSession'
+ export { actorWithApp, actor, digest } from './accountActor'
+ 
+@@ -23,11 +24,12 @@ export const available = (c: Context<typeConfig.Context>, name: identity.Provide
+   : !!(c.env.GITHUB_AUTH_CLIENT_ID && c.env.GITHUB_AUTH_CLIENT_SECRET && c.env.GITHUB_AUTH_APP_NAME)
+ 
+ export const readStatus = async (c: Context<typeConfig.Context>, user: userModel.Record, app: appModel.Record) => {
+-  const linked = await identity.list(c.env.DB, user.id)
++  const [linked, githubRetry] = await Promise.all([identity.list(c.env.DB, user.id), githubStatus(c, user, app)])
+   return {
+     canManage: !!(user.password && user.email && user.emailVerified),
+     ...(!user.password || !user.email ? { blockedBy: 'localAccount' } : !user.emailVerified ? { blockedBy: 'email' } : {}),
+     otpRequired: capabilities(c, user, app).otpRequired,
++    githubRetry,
+     providers: (['Google', 'GitHub'] as const).map((name) => ({
+       provider: name, available: available(c, name),
+       bound: linked.some((entry) => entry.provider === name),
+@@ -52,19 +54,35 @@ export const start = async (c: Context<typeConfig.Context>) => {
+   const name = provider(body.provider)
+   if (!available(c, name)) throw denied()
+   if (user.socialAccountType === name || (await identity.list(c.env.DB, user.id)).some((entry) => entry.provider === name)) throw denied()
+-  const challenge = await confirmSocial(c, user, app, body, 'bind', name)
+-  if (challenge) return c.json(challenge, 202)
+-  const state = statePrefix + random()
++  const delay = name === 'GitHub' && githubWait(c)?.delay
++  if (delay) {
++    c.header('Retry-After', String(Math.ceil(delay / 1000)))
++    return c.json({ error: 'GITHUB_RATE_LIMITED' }, 429)
++  }
++  let expiresAt: number
++  if (body.resume === true) {
++    if (name !== 'GitHub') throw denied()
++    await requireActive(c, user, c.get('access_token_body')!.browserSessionId)
++    const deadline = await resumeGithub(c, user, app)
++    if (!deadline) throw denied()
++    expiresAt = deadline
++  } else {
++    const challenge = await confirmSocial(c, user, app, body, 'bind', name)
++    if (challenge) return c.json(challenge, 202)
++    expiresAt = Date.now() + 300000
++  }
++  const state = (body.resume === true ? retryPrefix : statePrefix) + random()
+   const verifier = random()
+   const browser = random()
+-  const nonce = random()
++  // GitHub has no OIDC nonce. Keep the original step-up context server-side for a possible 429.
++  const nonce = name === 'Google' ? random() : await socialBinding(c, user, app, 'bind', name)
+   await identity.saveRequest(c.env.DB, {
+     state, provider: name, userId: user.id, clientId: c.env.NACCOUNT_PORTAL_CLIENT_ID!,
+     securityVersion: user.securityVersion ?? 0, browserSessionId: c.get('access_token_body')!.browserSessionId ?? null,
+     passwordFingerprint: await digest(user.password!), browserHash: await digest(browser), verifier, nonce,
+-    expiresAt: Date.now() + 300000,
++    expiresAt,
+   })
+-  setCookie(c, cookieName(name), browser, { httpOnly: true, secure: true, sameSite: 'Lax', path: '/', maxAge: 300 })
++  setCookie(c, cookieName(name), browser, { httpOnly: true, secure: true, sameSite: 'Lax', path: '/', maxAge: Math.ceil((expiresAt - Date.now()) / 1000) })
+   const params = new URLSearchParams({
+     client_id: name === 'Google' ? c.env.GOOGLE_AUTH_CLIENT_ID : c.env.GITHUB_AUTH_CLIENT_ID,
+     redirect_uri: callbackUri(c, name), response_type: 'code', state,
+@@ -81,8 +99,10 @@ async function providerJson(url: string, init: RequestInit): Promise<Record<stri
+   // the client secret, authorization code or bearer token to a redirect target.
+   const response = await fetch(url, { ...init, signal: AbortSignal.timeout(10000), redirect: 'manual' })
+   if (!response.ok) {
++    const limit = url === 'https://github.com/login/oauth/access_token' || url === 'https://api.github.com/user'
++      ? githubLimit(response) : undefined
+     await response.body?.cancel()
+-    throw denied()
++    throw limit ?? denied()
+   }
+   const json = await response.json()
+   if (!json || typeof json !== 'object') throw denied()
+@@ -92,11 +112,12 @@ async function providerJson(url: string, init: RequestInit): Promise<Record<stri
+ export const exchange = async (c: Context<typeConfig.Context>, request: identity.LinkRequest, code: string) => {
+   const google = request.provider === 'Google'
+   const response = await providerJson(google ? 'https://oauth2.googleapis.com/token' : 'https://github.com/login/oauth/access_token', {
+-    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
++    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json',
++      ...(!google && { 'User-Agent': c.env.GITHUB_AUTH_APP_NAME }) },
+     body: new URLSearchParams({
+       client_id: google ? c.env.GOOGLE_AUTH_CLIENT_ID : c.env.GITHUB_AUTH_CLIENT_ID,
+       client_secret: google ? c.env.GOOGLE_AUTH_CLIENT_SECRET! : c.env.GITHUB_AUTH_CLIENT_SECRET,
+-      grant_type: 'authorization_code', code, redirect_uri: callbackUri(c, request.provider), code_verifier: request.verifier,
++      ...(google && { grant_type: 'authorization_code' }), code, redirect_uri: callbackUri(c, request.provider), code_verifier: request.verifier,
+     }).toString(),
+   })
+   if (google) {
+@@ -139,8 +160,13 @@ export const callback = async (c: Context<typeConfig.Context>, name: identity.Pr
+       return raw
+     }
+     await getOwner()
+-    const external = await exchange(c, request, code).catch(() => null)
+-    if (!external) return c.redirect('/account?link_result=provider')
++    let external
++    try {
++      external = await exchange(c, request, code)
++    } catch (error) {
++      if (name === 'GitHub' && error instanceof GithubLimit) return await pauseGithub(c, request, error)
++      return c.redirect('/account?link_result=provider')
++    }
+     const owner = await getOwner()
+     await portalClient(c, request.clientId)
+     await identity.bind(c.env.DB, { provider: name, userId: request.userId, ...external }, owner.password!, request)
+diff --git a/server/src/services/githubBackoff.ts b/server/src/services/githubBackoff.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cc03ad0413c56ac3534c8bb9b0846267def897d
+--- /dev/null
++++ b/server/src/services/githubBackoff.ts
+@@ -0,0 +1,78 @@
++import { Context } from 'hono'
++import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
++import { typeConfig } from 'configs'
++import { appModel, userModel } from 'models'
++import { LinkRequest, consume } from 'models/socialIdentity'
++import { digest } from './accountActor'
++import { socialBinding } from './socialReauth'
++
++type C = Context<typeConfig.Context>
++const cookie = '__Host-naccount-github-wait'
++const options = { path: '/', secure: true, httpOnly: true, sameSite: 'Strict' } as const
++export const retryPrefix = 'naccount-link.retry.'
++const waitState = async (ticket: string) => 'github-wait.' + await digest(ticket)
++
++export class GithubLimit extends Error {
++  constructor(readonly seconds: number) { super('GITHUB_RATE_LIMITED') }
++}
++
++export function githubLimit(response: Response) {
++  const after = response.headers.get('Retry-After')
++  const exhausted = response.headers.get('X-RateLimit-Remaining') === '0'
++  if (response.status !== 429 && !(response.status === 403 && (exhausted || after))) return
++  const now = Date.now()
++  const delay = after && /^\d+$/.test(after) ? Number(after) : (Date.parse(after ?? '') - now) / 1000
++  const reset = exhausted ? Number(response.headers.get('X-RateLimit-Reset')) - now / 1000 : 0
++  const seconds = Math.max(Number.isFinite(delay) ? delay : 0, Number.isFinite(reset) ? reset : 0)
++  return new GithubLimit(Math.min(86400, Math.ceil(seconds > 0 ? seconds : 60)))
++}
++
++// A waiting row cannot be used as OAuth state. It holds no provider code, token or old PKCE verifier.
++// Only one new authorization, within the original MFA window, on the same tracked browser.
++export async function pauseGithub(c: C, request: LinkRequest, limit: GithubLimit) {
++  const repeated = request.state.startsWith(retryPrefix)
++  const seconds = repeated ? Math.max(120, limit.seconds) : limit.seconds
++  const now = Date.now()
++  const retryAt = now + seconds * 1000
++  const ticket = `${retryAt}.${crypto.randomUUID()}`
++  let maxAge = seconds
++  if (!repeated && request.browserSessionId && retryAt + 15000 < request.expiresAt) {
++    const inserted = await c.env.DB.prepare(`INSERT INTO naccount_link_request
++      (state,provider,userId,clientId,passwordFingerprint,browserHash,verifier,nonce,expiresAt,securityVersion,browserSessionId)
++      SELECT ?,'GitHub',?,?,?,?, '','',?,?,? WHERE NOT EXISTS
++      (SELECT 1 FROM naccount_link_request WHERE userId=? AND provider='GitHub' AND expiresAt>?) RETURNING userId`)
++      .bind(await waitState(ticket), request.userId, request.clientId, request.passwordFingerprint, request.nonce,
++        request.expiresAt, request.securityVersion, request.browserSessionId, request.userId, now).first()
++    if (inserted) maxAge = Math.ceil((request.expiresAt - now) / 1000)
++  }
++  setCookie(c, cookie, ticket, { ...options, maxAge })
++  return c.redirect('/account?link_result=github_limited')
++}
++
++export function githubWait(c: C) {
++  const ticket = getCookie(c, cookie)
++  if (!ticket || !/^\d{13}\.[0-9a-f-]{36}$/.test(ticket)) return
++  const delay = Number(ticket.slice(0, 13)) - Date.now()
++  if (delay > 86400000) return
++  return { ticket, delay: Math.max(0, delay) }
++}
++
++export async function githubStatus(c: C, user: userModel.Record, app: appModel.Record) {
++  const wait = githubWait(c)
++  if (!wait) return
++  const row = await c.env.DB.prepare(`SELECT expiresAt FROM naccount_link_request
++    WHERE state=? AND provider='GitHub' AND userId=? AND browserHash=? AND expiresAt>?`)
++    .bind(await waitState(wait.ticket), user.id, await socialBinding(c, user, app, 'bind', 'GitHub'), Date.now()).first<{ expiresAt: number }>()
++  return { delay: wait.delay, remaining: row ? Math.max(0, row.expiresAt - Date.now()) : 0 }
++}
++
++export async function resumeGithub(c: C, user: userModel.Record, app: appModel.Record) {
++  const wait = githubWait(c)
++  const sid = c.get('access_token_body')!.browserSessionId
++  if (!wait || wait.delay || !sid || !user.password || !user.emailVerified) return
++  const row = await consume(c.env.DB, await waitState(wait.ticket), 'GitHub', await socialBinding(c, user, app, 'bind', 'GitHub'))
++  if (!row || row.browserSessionId !== sid || row.userId !== user.id || row.clientId !== app.clientId ||
++    row.securityVersion !== user.securityVersion || row.passwordFingerprint !== await digest(user.password)) return
++  deleteCookie(c, cookie, options)
++  return row.expiresAt
++}
+diff --git a/server/src/services/socialReauth.ts b/server/src/services/socialReauth.ts
+index 37c12b16ca4d03ab2ad34364a4a50a1f57efb415..37d7113a89001c80999d77a4ae0b3e3f9e002ee7 100644
+--- a/server/src/services/socialReauth.ts
++++ b/server/src/services/socialReauth.ts
+@@ -10,14 +10,19 @@ type C = Context<typeConfig.Context>
+ const denied = () => new errorConfig.Forbidden('NACCOUNT_SOCIAL_REQUEST_DENIED')
+ const hashCode = (token: string, key: string, code: string) => digest([token, key, code].join(':'))
+ 
++export function socialBinding(c: C, user: userModel.Record, app: appModel.Record, action: 'bind' | 'unlink', provider: string) {
++  const { otpRequired, emailRequired, smsRequired } = capabilities(c, user, app)
++  return digest(JSON.stringify(['social', action, provider, user.id, user.securityVersion,
++    app.clientId, c.get('access_token_body')!.browserSessionId, user.password, user.email, user.otpSecret,
++    user.smsPhoneNumber, user.smsPhoneNumberVerified, user.otpVerified, otpRequired, emailRequired, smsRequired]))
++}
++
+ // Password and TOTP are checked on the initial request, never kept for a follow-up.
+ export async function confirmSocial(c: C, user: userModel.Record, app: appModel.Record,
+   body: Record<string, unknown>, action: 'bind' | 'unlink', provider: string) {
+   if (!user.email || !user.emailVerified || !user.password) throw denied()
+   const { otpRequired, emailRequired, smsRequired } = capabilities(c, user, app)
+-  const binding = await digest(JSON.stringify(['social', action, provider, user.id, user.securityVersion,
+-    app.clientId, c.get('access_token_body')!.browserSessionId, user.password, user.email, user.otpSecret,
+-    user.smsPhoneNumber, user.smsPhoneNumberVerified, user.otpVerified, otpRequired, emailRequired, smsRequired]))
++  const binding = await socialBinding(c, user, app, action, provider)
+   const required = [...(emailRequired ? ['currentEmailCode'] : []), ...(smsRequired ? ['currentSmsCode'] : [])]
+   if (body.challenge !== undefined) {
+     const token = body.challenge
