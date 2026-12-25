@@ -1,0 +1,1367 @@
+From 06fc8b946ce5e86ac5556dd5d91d49ff29a187c7 Mon Sep 17 00:00:00 2001
+From: aiaimimi0920 <153103332+aiaimimi0920@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:26:12 +0800
+Subject: [PATCH] feat(account): add scoped personal keys for PKCE sign-in and
+ API access
+
+NAccount-Patch-Topic: user-portal
+---
+ .../sqlite/0058_naccount_api_key.sql          |  67 ++++++
+ server/src/__tests__/normal/api-key.test.ts   | 227 ++++++++++++++++++
+ server/src/configs/type.ts                    |   5 +-
+ server/src/handlers/oauth.tsx                 |  10 +
+ server/src/middlewares/setup.ts               |   2 +-
+ server/src/pages/account/Account.test.tsx     |  11 +
+ server/src/pages/account/Account.tsx          |  20 +-
+ .../src/pages/account/ApiKeysDialog.test.tsx  |  61 +++++
+ server/src/pages/account/ApiKeysDialog.tsx    | 140 +++++++++++
+ server/src/pages/account/ProfileActions.tsx   |   4 +-
+ server/src/pages/account/auth.ts              |   1 +
+ server/src/pages/account/portal.css           |   4 +-
+ server/src/pages/blocks/ApiKeySignIn.tsx      |  50 ++++
+ server/src/pages/blocks/SignIn.tsx            |   4 +
+ server/src/router.tsx                         |   4 +-
+ server/src/routes/apiKey.ts                   |  35 +++
+ server/src/services/accountActor.ts           |   2 +-
+ server/src/services/accountProfile.ts         |   6 +
+ server/src/services/accountSecurity.ts        |  27 ++-
+ server/src/services/apiKeyLogin.ts            |  82 +++++++
+ server/src/services/apiKeyManagement.ts       | 131 ++++++++++
+ server/src/services/apiKeyPolicy.ts           | 118 +++++++++
+ server/src/services/jwt.ts                    |   6 +-
+ 23 files changed, 996 insertions(+), 21 deletions(-)
+ create mode 100644 server/migrations/sqlite/0058_naccount_api_key.sql
+ create mode 100644 server/src/__tests__/normal/api-key.test.ts
+ create mode 100644 server/src/pages/account/ApiKeysDialog.test.tsx
+ create mode 100644 server/src/pages/account/ApiKeysDialog.tsx
+ create mode 100644 server/src/pages/blocks/ApiKeySignIn.tsx
+ create mode 100644 server/src/routes/apiKey.ts
+ create mode 100644 server/src/services/apiKeyLogin.ts
+ create mode 100644 server/src/services/apiKeyManagement.ts
+ create mode 100644 server/src/services/apiKeyPolicy.ts
+
+diff --git a/server/migrations/sqlite/0058_naccount_api_key.sql b/server/migrations/sqlite/0058_naccount_api_key.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f5aa4a61dba831db0a560f702626adf045ad5a1
+--- /dev/null
++++ b/server/migrations/sqlite/0058_naccount_api_key.sql
+@@ -0,0 +1,67 @@
++-- Secret material and authorization codes are never stored in plaintext.
++CREATE TABLE naccount_api_key (
++  id TEXT PRIMARY KEY,
++  userId INTEGER NOT NULL REFERENCES user(id) ON DELETE CASCADE,
++  securityVersion INTEGER NOT NULL,
++  name TEXT NOT NULL,
++  kind TEXT NOT NULL CHECK(kind IN ('login','access')),
++  grants TEXT NOT NULL CHECK(json_valid(grants)),
++  secretHash TEXT UNIQUE,
++  suffix TEXT NOT NULL,
++  generation INTEGER NOT NULL DEFAULT 1,
++  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','disabled','revoked')),
++  createdAt INTEGER NOT NULL,
++  expiresAt INTEGER,
++  lastUsedAt INTEGER,
++  lastClientId TEXT
++);
++CREATE INDEX naccount_api_key_owner ON naccount_api_key(userId,createdAt);
++CREATE TABLE naccount_api_key_proof (
++  id TEXT PRIMARY KEY, userId INTEGER NOT NULL REFERENCES user(id) ON DELETE CASCADE,
++  guard TEXT NOT NULL, intent TEXT NOT NULL, proofs TEXT NOT NULL, expiresAt INTEGER NOT NULL,
++  attempts INTEGER NOT NULL DEFAULT 0
++);
++CREATE INDEX naccount_key_proof_exp ON naccount_api_key_proof(expiresAt);
++CREATE TABLE naccount_api_key_code (
++  codeHash TEXT PRIMARY KEY, keyId TEXT NOT NULL REFERENCES naccount_api_key(id) ON DELETE CASCADE,
++  generation INTEGER NOT NULL, clientId TEXT NOT NULL, redirectUri TEXT NOT NULL,
++  challenge TEXT NOT NULL, expiresAt INTEGER NOT NULL
++);
++CREATE INDEX naccount_key_code_exp ON naccount_api_key_code(expiresAt);
++CREATE TABLE naccount_api_key_event (
++  id INTEGER PRIMARY KEY, userId INTEGER NOT NULL REFERENCES user(id) ON DELETE CASCADE,
++  keyId TEXT NOT NULL, action TEXT NOT NULL, clientId TEXT, createdAt INTEGER NOT NULL DEFAULT (unixepoch()*1000)
++);
++CREATE INDEX naccount_key_events ON naccount_api_key_event(userId,id);
++CREATE TRIGGER naccount_key_created AFTER INSERT ON naccount_api_key BEGIN
++  INSERT INTO naccount_api_key_event(userId,keyId,action) VALUES(NEW.userId,NEW.id,'created');
++END;
++CREATE TRIGGER naccount_key_changed AFTER UPDATE OF generation ON naccount_api_key BEGIN
++  INSERT INTO naccount_api_key_event(userId,keyId,action) VALUES(NEW.userId,NEW.id,
++    CASE WHEN NEW.status<>'active' THEN NEW.status WHEN NEW.secretHash<>OLD.secretHash THEN 'rotated' ELSE 'enabled' END);
++END;
++CREATE TRIGGER naccount_key_used AFTER UPDATE OF lastUsedAt ON naccount_api_key WHEN NEW.lastUsedAt IS NOT NULL BEGIN
++  INSERT INTO naccount_api_key_event(userId,keyId,action,clientId) VALUES(NEW.userId,NEW.id,NEW.kind,NEW.lastClientId);
++  DELETE FROM naccount_api_key_event WHERE userId=NEW.userId AND id <=
++    (SELECT id FROM naccount_api_key_event WHERE userId=NEW.userId ORDER BY id DESC LIMIT 1 OFFSET 200);
++END;
++CREATE TRIGGER naccount_key_invalidated AFTER UPDATE OF securityVersion,isActive,deletedAt ON user
++WHEN NEW.securityVersion<>OLD.securityVersion OR NEW.isActive=0 OR NEW.deletedAt IS NOT NULL BEGIN
++  UPDATE naccount_api_key SET status='revoked',secretHash=NULL,generation=generation+1 WHERE userId=NEW.id AND status<>'revoked';
++  DELETE FROM naccount_api_key_proof WHERE userId=NEW.id;
++  DELETE FROM naccount_api_key WHERE userId=NEW.id AND NEW.deletedAt IS NOT NULL;
++  DELETE FROM naccount_api_key_event WHERE userId=NEW.id AND NEW.deletedAt IS NOT NULL;
++END;
++-- Re-consenting to an app must not silently revive an old personal key for that app.
++CREATE TRIGGER naccount_key_unbound AFTER UPDATE OF revokedAt ON naccount_user_app_binding
++WHEN OLD.revokedAt IS NULL AND NEW.revokedAt IS NOT NULL BEGIN
++  DELETE FROM naccount_api_key_proof WHERE userId=NEW.userId;
++  UPDATE naccount_api_key SET grants=(
++    SELECT json_group_array(json(value)) FROM json_each(naccount_api_key.grants)
++    WHERE json_extract(value,'$.appId')<>NEW.appId
++  ) WHERE userId=NEW.userId AND status<>'revoked' AND EXISTS(
++    SELECT 1 FROM json_each(naccount_api_key.grants) WHERE json_extract(value,'$.appId')=NEW.appId
++  );
++  UPDATE naccount_api_key SET status='revoked',secretHash=NULL,generation=generation+1
++    WHERE userId=NEW.userId AND status<>'revoked' AND json_array_length(grants)=0;
++END;
+diff --git a/server/src/__tests__/normal/api-key.test.ts b/server/src/__tests__/normal/api-key.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..283683b0ca1129f05d516a9f6e273605d7a66866
+--- /dev/null
++++ b/server/src/__tests__/normal/api-key.test.ts
+@@ -0,0 +1,227 @@
++import { generateKeyPairSync } from 'node:crypto'
++import { Context } from 'hono'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { migrate, mock } from 'tests/mock'
++import { adapterConfig, typeConfig } from 'configs'
++import { emailService, jwtService } from 'services'
++import { cryptoUtil } from 'utils'
++import { digest } from 'services/accountActor'
++import { recordUserAppLogin, revokeUserAppBinding } from 'models/appDirectory'
++import app from 'index'
++
++const rsa = generateKeyPairSync('rsa', {
++  modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
++})
++const issuer = 'https://auth.example.test'
++const portal = 'naccount-user-portal'
++const mail = 'easyemail-web'
++const redirect = 'https://mail.aiaimimi.com/callback'
++const password = 'Local-Fixture-729!'
++const hash = cryptoUtil.bcryptText(password)
++const keys = '/account/api/keys'
++const base = '/api/auth/api-key/'
++const login = base + 'login'
++const verifier = 'x'.repeat(64)
++const create = { name: 'laptop', action: 'create', password, kind: 'login', grants: 'all', expiresAt: null }
++let db: Awaited<ReturnType<typeof migrate>>
++let env: typeConfig.Bindings
++let owner: string
++const token = (sub: string) => jwtService.signWithKid(new Context(new Request(issuer), { env }), {
++  sub, azp: portal, iss: issuer, scope: 'openid profile', tokenType: 'user', securityVersion: 0,
++  iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 300,
++})
++const request = (path: string, body?: object, bearer?: string) => app.request(path, {
++  method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', ...(bearer ? { Authorization: 'Bearer ' + bearer } : {}) },
++  body: body ? JSON.stringify(body) : undefined,
++}, env)
++const ok = async (response: Response | Promise<Response>) => {
++  const res = await response
++  expect(res.status).toBe(200)
++  return await res.json() as any
++}
++const issue = (options = {}) => ok(request(keys, { ...create, ...options }, owner))
++const authorize = async (apiKey: string, options = {}) => request(base + 'authorize', {
++  apiKey, clientId: mail, redirectUri: redirect, responseType: 'code', policy: 'sign_in_or_sign_up',
++  scope: 'openid profile offline_access', state: 'local-state', codeChallengeMethod: 'S256', codeChallenge: await digest(verifier), ...options,
++})
++const redeem = (code: string, options = {}) => app.request('/oauth2/v1/token', {
++  method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
++  body: new URLSearchParams({ code, grant_type: 'authorization_code', redirect_uri: redirect, client_id: mail, code_verifier: verifier, ...options }),
++}, env)
++
++beforeEach(async () => {
++  vi.stubEnv('AUTH_SERVER_URL', issuer)
++  db = await migrate()
++  db.prepare('INSERT INTO user(authId,email,password,emailVerified,otpSecret) VALUES(?,?,?,1,?)').run('owner', 'owner@example.test', hash, '')
++  db.prepare('UPDATE app SET redirectUris=? WHERE clientId=?').run(issuer + '/account', portal)
++  db.exec(`INSERT INTO user(authId,email,otpSecret) VALUES('other','other@example.test','');
++    INSERT INTO app(name,type,clientId,secret,redirectUris) VALUES('Mail','spa','easyemail-web','','https://mail.aiaimimi.com/callback');
++    INSERT INTO app_scope(appId,scopeId) SELECT a.id,s.id FROM app a CROSS JOIN scope s
++      WHERE a.clientId='easyemail-web' AND s.name IN ('openid','profile');
++    INSERT INTO user_app_consent(userId,appId,scopes) SELECT 1,id,'["openid","profile"]' FROM app WHERE clientId='easyemail-web';`)
++  const fixture = mock(db)
++  env = { ...process.env, ...fixture, AUTH_SERVER_URL: issuer, NACCOUNT_PORTAL_CLIENT_ID: portal,
++    ENABLE_USER_APP_CONSENT: true, PG_CONNECTION_STRING: '', OTP_MFA_IS_REQUIRED: false, ENFORCE_ONE_MFA_ENROLLMENT: [],
++    EMAIL_MFA_IS_REQUIRED: false, SMS_MFA_IS_REQUIRED: false, SPA_ACCESS_TOKEN_EXPIRES_IN: 600,
++    KV: { ...fixture.KV, get: async (key: string) => {
++      if (key === adapterConfig.BaseKVKey.JwtPublicSecret) return rsa.publicKey
++      if (key === adapterConfig.BaseKVKey.JwtPrivateSecret) return rsa.privateKey
++      return null
++    } },
++  } as unknown as typeConfig.Bindings
++  await recordUserAppLogin(env.DB, 1, mail, 0, 'openid profile')
++  owner = await token('owner')
++})
++afterEach(() => { db.close(); vi.restoreAllMocks(); vi.unstubAllEnvs() })
++
++describe('Scoped personal keys', () => {
++  it('supports the portal callback without client_id, and only one simultaneous redemption wins', async () => {
++    const { apiKey } = await issue({ grants: [{ clientId: portal }, { clientId: mail }] })
++    const redirectUri = issuer + '/account'
++    const { code } = await ok(authorize(apiKey, { clientId: portal, redirectUri }))
++    const submit = () => app.request('/oauth2/v1/token', {
++      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
++      body: new URLSearchParams({ code, grant_type: 'authorization_code', redirect_uri: redirectUri, code_verifier: verifier }),
++    }, env)
++    const responses = await Promise.all([submit(), submit()])
++    expect(responses.filter((r) => r.ok)).toHaveLength(1)
++    const { access_token: access } = await ok(responses.find((r) => r.ok)!)
++    expect(await ok(request('/account/api/profile', undefined, access))).toMatchObject({ keyExpiresAt: expect.any(Number) })
++  })
++  it('does not revive a withdrawn grant on re-login; keeps other grants and clears deleted accounts', async () => {
++    const { apiKey } = await issue()
++    const { apiKey: single } = await issue({ grants: [{ clientId: mail }] })
++    const row = db.prepare('SELECT id FROM app WHERE clientId=?').get(mail) as { id: number }
++    await revokeUserAppBinding(env.DB, 1, row.id)
++    await recordUserAppLogin(env.DB, 1, mail, 0, 'openid profile')
++    expect((await request(login, { apiKey, clientId: mail })).status).toBe(401)
++    expect((await request(login, { apiKey: single })).status).toBe(401)
++    await ok(request(login, { apiKey, clientId: portal }))
++    db.exec('UPDATE user SET deletedAt=CURRENT_TIMESTAMP WHERE id=1')
++    expect(db.prepare('SELECT id FROM naccount_api_key').all()).toEqual([])
++    expect(db.prepare('SELECT id FROM naccount_api_key_event').all()).toEqual([])
++  })
++  it('does not return tokens when another request withdraws the grant during signing', async () => {
++    const { apiKey } = await issue()
++    const row = db.prepare('SELECT id FROM app WHERE clientId=?').get(mail) as { id: number }
++    const sign = jwtService.signWithKid
++    vi.spyOn(jwtService, 'signWithKid').mockImplementationOnce(async (...args) => {
++      const signed = await sign(...args)
++      await revokeUserAppBinding(env.DB, 1, row.id)
++      return signed
++    })
++    expect((await request(login, { apiKey, clientId: mail })).status).toBe(401)
++    await ok(request(login, { apiKey, clientId: portal }))
++  })
++  it('rejects URL parameters, malformed or oversized bodies and rate-limits failures', async () => {
++    expect((await request(login + '?apiKey=fixture', {})).status).toBe(400)
++    expect((await request(login, { apiKey: 'a'.repeat(18000) })).status).toBe(413)
++    expect((await app.request(login, { method: 'POST', body: 'not json' }, env)).status).toBe(415)
++    for (let i = 0; i < 60; i++) expect((await request(login, { apiKey: 'invalid' })).status).toBe(401)
++    expect((await request(login, { apiKey: 'invalid' })).status).toBe(429)
++  })
++  it('accepts a single secret, never returns it again, and isolates the portal from privileged endpoints', async () => {
++    const { apiKey } = await issue()
++    expect(apiKey).toMatch(/^nak_live_[\w-]{43}$/)
++    expect(JSON.stringify(db.prepare('SELECT * FROM naccount_api_key').all())).not.toContain(apiKey)
++    const res = await request(login, { apiKey })
++    expect(res.headers.get('Cache-Control')).toBe('no-store')
++    expect(res.headers.get('Set-Cookie')).toBeNull()
++    const result = await ok(Promise.resolve(res))
++    expect(result).toMatchObject({ scope: 'openid profile', client_id: portal, expires_in: 300 })
++    expect(result.refresh_token).toBeUndefined()
++    const access = result.access_token
++    expect(await ok(request('/account/api/profile?include=social', undefined, access))).toMatchObject({ authId: 'owner', canEdit: false, email: null })
++    for (const path of [keys, '/account/api/security/status', '/account/api/apps', '/account/api/social', '/account/api/sessions']) {
++      expect((await request(path, undefined, access)).ok).toBe(false)
++    }
++    expect((await request(keys, create, access)).ok).toBe(false)
++    const list = await ok(request(keys, undefined, owner))
++    expect(list.keys[0]).toMatchObject({ suffix: apiKey.slice(-4), lastClientId: portal, lastUsedAt: expect.any(Number) })
++    expect(JSON.stringify(list)).not.toContain(apiKey)
++    expect(JSON.stringify(list)).not.toContain('secretHash')
++    expect(list.events.map((e: any) => e.action)).toEqual(['login', 'created'])
++  })
++  it('pins PKCE, redirect, client, policy and scope, consumes once and rechecks consent', async () => {
++    const { apiKey } = await issue({ grants: [{ clientId: mail }] })
++    for (const change of [{ redirectUri: issuer + '/other' }, { codeChallengeMethod: 'plain' }, { policy: 'change_password' }, { scope: 'openid profile admin' }]) {
++      expect((await authorize(apiKey, change)).ok).toBe(false)
++    }
++    const { code, state } = await ok(authorize(apiKey))
++    expect(state).toBe('local-state')
++    for (const change of [{ code_verifier: 'y'.repeat(64) }, { client_id: portal }, { redirect_uri: issuer + '/account' }]) {
++      expect((await redeem(code, change)).ok).toBe(false)
++    }
++    const result = await ok(redeem(code))
++    expect(result.id_token).toBeTruthy()
++    expect(result.refresh_token).toBeUndefined()
++    expect((await redeem(code)).ok).toBe(false)
++    expect((await request('/account/api/profile', undefined, result.access_token)).ok).toBe(false)
++    const info = () => request('/oauth2/v1/userinfo', undefined, result.access_token)
++    expect(await ok(info())).toMatchObject({ sub: 'owner' })
++    const second = await ok(authorize(apiKey))
++    db.exec('UPDATE user_app_consent SET deletedAt=CURRENT_TIMESTAMP')
++    expect((await info()).ok).toBe(false)
++    expect((await redeem(second.code)).ok).toBe(false)
++    expect((await request(login, { apiKey })).ok).toBe(false)
++  })
++  it('checks owner, proof, generation and immediate disable, rotate and revocation', async () => {
++    expect((await request(keys, { ...create, password: 'wrong' }, owner)).ok).toBe(false)
++    const { id, apiKey } = await issue({ grants: [{ clientId: portal }] })
++    expect((await request(login, { apiKey, clientId: mail })).ok).toBe(false)
++    const original = await ok(request(login, { apiKey }))
++    const change = (action: string, generation: number, auth = owner) => request(keys, { id, action, generation, password }, auth)
++    expect((await change('disable', 1, await token('other'))).ok).toBe(false)
++    await ok(change('disable', 1))
++    expect((await request(login, { apiKey })).ok).toBe(false)
++    await ok(change('enable', 2))
++    expect((await request('/oauth2/v1/userinfo', undefined, original.access_token)).ok).toBe(false)
++    const replacement = await ok(change('rotate', 3))
++    expect((await change('rotate', 3)).ok).toBe(false)
++    expect((await request(login, { apiKey })).ok).toBe(false)
++    await ok(request(login, { apiKey: replacement.apiKey }))
++    await ok(change('revoke', 4))
++    expect((await change('enable', 5)).ok).toBe(false)
++    expect((await request(login, { apiKey: replacement.apiKey })).ok).toBe(false)
++  })
++  it('limits access-only tokens to approved app permissions and expiration', async () => {
++    const grants = [{ clientId: mail, scopes: ['messages:read'] }]
++    const { apiKey } = await issue({ kind: 'access', grants, expiresAt: Date.now() + 90000 })
++    expect((await request(login, { apiKey })).ok).toBe(false)
++    expect((await authorize(apiKey)).ok).toBe(false)
++    expect((await request(base + 'token', { apiKey, scope: 'messages:send' })).ok).toBe(false)
++    const result = await ok(request(base + 'token', { apiKey }))
++    expect(result.scope).toBe('messages:read')
++    expect(result.expires_in).toBeLessThanOrEqual(90)
++    expect(result.id_token).toBeUndefined()
++    expect((await request('/oauth2/v1/userinfo', undefined, result.access_token)).ok).toBe(false)
++    db.exec('UPDATE naccount_api_key SET expiresAt=1')
++    expect((await request(base + 'token', { apiKey })).ok).toBe(false)
++  })
++  it('denies unbound apps, invalid permissions, expired inputs, forced MFA and stale account epochs', async () => {
++    for (const change of [{ grants: [] }, { grants: [{ clientId: 'unknown' }] }, { expiresAt: 1 },
++      { kind: 'access', grants: [{ clientId: mail, scopes: ['admin'] }] }]) {
++      expect((await request(keys, { ...create, ...change }, owner)).ok).toBe(false)
++    }
++    const { apiKey } = await issue()
++    db.exec("UPDATE app SET useSystemMfaConfig=0,requireOtpMfa=1 WHERE clientId='easyemail-web'")
++    expect((await request(login, { apiKey, clientId: mail })).ok).toBe(false)
++    db.exec('UPDATE user SET securityVersion=1')
++    expect((await request(login, { apiKey })).ok).toBe(false)
++  })
++  it('binds an emailed second proof to the creation intent and consumes it once', async () => {
++    Object.assign(env, { EMAIL_PROVIDER_NAME: 'resend', RESEND_API_KEY: 'fixture', RESEND_SENDER_ADDRESS: 'sender@example.test' })
++    vi.spyOn(emailService, 'sendChangeEmailVerificationCode').mockResolvedValue('654321')
++    Object.assign(env, { ENFORCE_ONE_MFA_ENROLLMENT: ['otp', 'email'] })
++    expect((await ok(request(keys, undefined, owner))).apps).toEqual([])
++    db.exec("UPDATE user SET password=NULL,mfaTypes='email'")
++    const start = await request(keys, { ...create, grants: [{ clientId: portal }] }, owner)
++    expect(start.status).toBe(202)
++    const { challenge } = await start.json() as any
++    const confirm = (emailCode: string) => request(keys + '/confirm', { challenge, emailCode, grants: 'all' }, owner)
++    expect((await confirm('123456')).ok).toBe(false)
++    const { apiKey } = await ok(confirm('654321'))
++    expect((await confirm('654321')).ok).toBe(false)
++    expect((await request(login, { apiKey, clientId: mail })).ok).toBe(false)
++  })
++})
+diff --git a/server/src/configs/type.ts b/server/src/configs/type.ts
+index 6021f5f29ba53ba18df6e74b58e6ed03d0d574d3..d42693f40ad6cf26eb816e11cf3f9a8e12fb80d6 100644
+--- a/server/src/configs/type.ts
++++ b/server/src/configs/type.ts
+@@ -174,7 +174,10 @@ export interface EmbeddedSessionBodyWithUser {
+ export interface AccessTokenBody {
+   browserSessionId?: string;
+   securityVersion?: number;
+-  tokenType?: 'user' | 'service';
++  tokenType?: 'user' | 'service' | 'api_key';
++  keyId?: string;
++  generation?: number;
++  aud?: string;
+   sub: string;
+   azp: string;
+   iss: string;
+diff --git a/server/src/handlers/oauth.tsx b/server/src/handlers/oauth.tsx
+index eabc894d823a97b819fcdf42e79160adf0dfd5d0..55d812d2b6121ce1fdd37141e17d4362af717853 100644
+--- a/server/src/handlers/oauth.tsx
++++ b/server/src/handlers/oauth.tsx
+@@ -1,5 +1,6 @@
+ import { Context } from 'hono'
+ import { needsReauth } from 'services/policyReauth'
++import { redeem } from 'services/apiKeyLogin'
+ import {
+   ClientType, PostTokenByClientCredentialsRes,
+   genRandomString,
+@@ -239,6 +240,11 @@ export const postTokenAuthCode = async (c: Context<typeConfig.Context>) => {
+   })
+   await validateUtil.dto(bodyDto)
+ 
++  if (bodyDto.code.startsWith('nakc_')) {
++    const response = await redeem(c, bodyDto)
++    await authCodeHook.postTokenExchangeWithAuthCode()
++    return response
++  }
+   const authInfo = await kvService.getAuthCodeBody(
+     c.env.KV,
+     bodyDto.code,
+@@ -391,6 +397,10 @@ export const getLogout = async (c: Context<typeConfig.Context>) => {
+ 
+ export const getUserInfo = async (c: Context<typeConfig.Context>) => {
+   const accessTokenBody = c.get('access_token_body')!
++  if (accessTokenBody.tokenType === 'api_key') {
++    const user = c.get('verified_access_user')!.user
++    return c.json({ sub: user.authId, authId: user.authId, first_name: user.firstName, last_name: user.lastName, locale: user.locale })
++  }
+ 
+   const user = await userService.getUserInfo(
+     c,
+diff --git a/server/src/middlewares/setup.ts b/server/src/middlewares/setup.ts
+index 837acb4ab63701c2aef86ed5ac4d50b63103c69d..588009bc381b020e1e9685160322cab5d83c720f 100644
+--- a/server/src/middlewares/setup.ts
++++ b/server/src/middlewares/setup.ts
+@@ -36,7 +36,7 @@ export const session = async (
+   const { SERVER_SESSION_EXPIRES_IN: expiresIn } = env(c)
+   if (!expiresIn || statelessPaths.has(c.req.path) || c.req.path.startsWith('/account/') ||
+       c.req.path.startsWith('/api/v1/') || c.req.path.startsWith('/api/loom/v1/') ||
+-      c.req.path.startsWith('/api/vault/v1/')) {
++      c.req.path.startsWith('/api/vault/v1/') || c.req.path.startsWith('/api/auth/api-key/')) {
+     await next()
+     return
+   }
+diff --git a/server/src/pages/account/Account.test.tsx b/server/src/pages/account/Account.test.tsx
+index eb187df1a45826d4dfacd40cb24dab6b85125e2a..02ba68efec661b339eedf20ffe28a7b4ca507a4b 100644
+--- a/server/src/pages/account/Account.test.tsx
++++ b/server/src/pages/account/Account.test.tsx
+@@ -29,6 +29,17 @@ beforeEach(() => {
+ afterEach(() => { render(null, container); container.remove() })
+ 
+ describe('ordinary-user account center', () => {
++  it('hides all account controls and vault deep links after key login', async () => {
++    window.history.replaceState(null, '', '/account#vault')
++    vi.mocked(auth.restore).mockResolvedValue('restricted')
++    vi.mocked(auth.profile).mockResolvedValue({ authId: 'owner', email: null, emailVerified: false, keyExpiresAt: Date.now() + 60000 })
++    render(<Account />, container)
++    await waitFor(() => expect(container.textContent).toContain('密钥登录'))
++    expect(container.querySelector('nav')).toBeNull()
++    expect(container.textContent).not.toContain('管理 API 密钥')
++    expect(container.textContent).not.toContain('修改密码')
++    expect(container.textContent).not.toContain('托管账户')
++  })
+   it('offers separate login and registration without an admin role', async () => {
+     render(<Account />, container)
+     await waitFor(() => expect(getByRole(container, 'button', { name: '注册账号' })).toBeTruthy())
+diff --git a/server/src/pages/account/Account.tsx b/server/src/pages/account/Account.tsx
+index d740bef55ac7a37b351eff69e4a924fd50c1e48d..4f7991977ffa1eb98329f04bc5e9599d38c8beb7 100644
+--- a/server/src/pages/account/Account.tsx
++++ b/server/src/pages/account/Account.tsx
+@@ -9,6 +9,7 @@ import SecurityDialog, { SecurityAction } from './SecurityDialog'
+ import SessionsDialog from './SessionsDialog'
+ import BrowserSessionsDialog from './BrowserSessionsDialog'
+ import ActivityDialog from './ActivityDialog'
++import ApiKeysDialog from './ApiKeysDialog'
+ import Icon from './Icons'
+ import AuthDialog from './AuthDialog'
+ import beaver from './beaver.svg'
+@@ -34,7 +35,7 @@ export default function Account() {
+   const [section, setSection] = useState(resolveSection)
+   const [menu, setMenu] = useState(false)
+   const [dialog, setDialog] = useState<SecurityAction | null>(null)
+-  const [sessionsOpen, setSessionsOpen] = useState<'browser' | 'renewal' | 'activity' | null>(null)
++  const [sessionsOpen, setSessionsOpen] = useState<'browser' | 'renewal' | 'activity' | 'keys' | null>(null)
+   const [authDialog, setAuthDialog] = useState<AuthAction | null>(null)
+   const menuRef = useRef<HTMLDivElement>(null)
+   const menuButton = useRef<HTMLButtonElement>(null)
+@@ -148,6 +149,20 @@ export default function Account() {
+   }
+ 
+   const sections = { profile: t.navProfile, apps: t.navApps, vault: t.navVault }
++  const expires = user?.keyExpiresAt
++  useEffect(() => {
++    if (!expires) return
++    const timer = setTimeout(() => signedOut(errors.SESSION_EXPIRED), Math.max(0, expires - Date.now()))
++    return () => clearTimeout(timer)
++  }, [expires])
++  if (user && expires) return <div class='naccount guest' lang={locale}>
++    <main class='layout'><div class='page-content'><section class='entry-card'>
++      <h1>{user.nickname || 'NAccount'}</h1>
++      <p>ID: {user.authId}</p><p>{user.signature}</p>
++      <p class='muted'>{locale === 'zh' ? '密钥登录 · 只读，有效至 ' : 'API key · Read only until '}{new Date(expires).toLocaleTimeString(locale)}</p>
++      <button class='btn' onClick={() => { auth.clearSession(); signedOut('') }}>{t.logout}</button>
++    </section></div></main>
++  </div>
+   return <div class={`naccount ${user ? 'workspace' : 'guest'}`} lang={locale}>
+     <header class='top'>
+       <a class='brand' href='#profile' aria-label={t.homeAria}><img src={beaver} width='34' height='34' alt='' />NAccount</a>
+@@ -208,7 +223,7 @@ export default function Account() {
+           </div>
+         </div>
+         <ProfileActions user={user} accessToken={accessToken} locale={locale} busy={busy} initialSocial={initialSocial}
+-          openSecurity={setDialog} openSessions={() => setSessionsOpen('browser')} openActivity={() => setSessionsOpen('activity')}
++          openSecurity={setDialog} openSessions={() => setSessionsOpen('browser')} openActivity={() => setSessionsOpen('activity')} openKeys={() => setSessionsOpen('keys')}
+           openPasskey={canManagePasskey ? () => setAuthDialog('manage_passkey') : undefined}
+           openRecovery={canManageRecoveryCode ? () => setAuthDialog('manage_recovery_code') : undefined} />
+       </section>}
+@@ -218,6 +233,7 @@ export default function Account() {
+       policy={authDialog === 'login' || authDialog === 'signup' ? undefined : authDialog} locale={locale}
+       onClose={() => setAuthDialog(null)}
+       onAuthenticated={(token, nextUser) => { setAccessToken(token); setUser(nextUser); setInitialSocial(nextUser.social); setAuthDialog(null); setError('') }} />}
++    {sessionsOpen === 'keys' && accessToken && <ApiKeysDialog accessToken={accessToken} locale={locale} onClose={() => setSessionsOpen(null)} />}
+     {sessionsOpen === 'activity' && accessToken && <ActivityDialog accessToken={accessToken} locale={locale}
+       onClose={() => setSessionsOpen(null)} onSessions={() => setSessionsOpen('browser')} />}
+     {sessionsOpen === 'browser' && accessToken && <BrowserSessionsDialog accessToken={accessToken} locale={locale}
+diff --git a/server/src/pages/account/ApiKeysDialog.test.tsx b/server/src/pages/account/ApiKeysDialog.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..085df89545779b2f5ad331b77def86c4ee33e01d
+--- /dev/null
++++ b/server/src/pages/account/ApiKeysDialog.test.tsx
+@@ -0,0 +1,61 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { render } from 'hono/jsx/dom'
++import { fireEvent, getByLabelText, getByRole, waitFor } from '@testing-library/dom'
++import ApiKeysDialog from './ApiKeysDialog'
++import ApiKeySignIn from '../blocks/ApiKeySignIn'
++import { AuthRuntimeContext } from '../tools/authRuntime'
++import { Policy } from 'dtos/oauth'
++
++const fixture = 'nak_live_' + 'x'.repeat(43)
++const directory = { apps: [{ clientId: 'mail', name: 'Mail', access: ['messages:read', 'messages:send'] }],
++  keys: [], events: [], canCreate: true, passwordRequired: true, otpRequired: false }
++let root: HTMLDivElement
++const button = (name: string) => getByRole(root, 'button', { name })
++const field = (name: string) => getByLabelText(root, name) as HTMLInputElement
++beforeEach(() => {
++  root = document.createElement('div'); document.body.appendChild(root)
++  HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', '') }
++})
++afterEach(() => { render(null, root); root.remove(); vi.unstubAllGlobals() })
++
++describe('API key dialogs', () => {
++  it('submits only selected permissions and clears the one-time secret', async () => {
++    const fetcher = vi.fn().mockResolvedValueOnce(Response.json(directory))
++      .mockResolvedValueOnce(Response.json({ apiKey: fixture, id: 'local' })).mockResolvedValueOnce(Response.json(directory))
++    vi.stubGlobal('fetch', fetcher)
++    render(<ApiKeysDialog locale='zh' accessToken='portal' onClose={() => {}} />, root)
++    await waitFor(() => fireEvent.click(button('创建密钥')))
++    await waitFor(() => expect(field('用途')).toBeTruthy())
++    fireEvent.input(field('用途'), { target: { value: 'access' } })
++    await waitFor(() => expect(field('messages:read')).toBeTruthy())
++    fireEvent.click(field('messages:read'))
++    field('名称').value = 'runner'; field('当前密码').value = 'test'
++    field('有效期').value = '0'
++    fireEvent.click(button('创建密钥'))
++    await waitFor(() => expect(root.querySelector('code')?.textContent).toBe(fixture))
++    expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ action: 'create', name: 'runner', password: 'test',
++      kind: 'access', grants: [{ clientId: 'mail', scopes: ['messages:read'] }], expiresAt: null })
++    fireEvent.click(button('已保存'))
++    await waitFor(() => expect(root.textContent).not.toContain(fixture))
++  })
++  it('sends the secret in a POST only and passes just a code to the embedded callback', async () => {
++    const code = 'nakc_' + 'a'.repeat(43)
++    const redirectUri = 'https://auth.example.test/account'
++    const runtime = { url: new URL(redirectUri), active: true, initialProps: {}, complete: vi.fn() }
++    const fetcher = vi.fn().mockResolvedValue(Response.json({ code, state: 'local', redirectUri }))
++    vi.stubGlobal('fetch', fetcher)
++    render(<AuthRuntimeContext.Provider value={runtime}><ApiKeySignIn locale='zh' onSwitchView={() => {}}
++      params={{ clientId: 'portal', state: 'local', redirectUri, scope: 'openid profile', codeChallenge: 'a'.repeat(43),
++        codeChallengeMethod: 'S256', responseType: 'code', org: '', locale: 'zh', policy: Policy.SignInOrSignUp }} /></AuthRuntimeContext.Provider>, root)
++    fireEvent.click(button('使用 API 密钥登录'))
++    await waitFor(() => expect(field('API Key')).toBeTruthy())
++    field('API Key').value = fixture
++    fireEvent.click(button('使用 API 密钥登录'))
++    await waitFor(() => expect(runtime.complete).toHaveBeenCalledTimes(1))
++    expect(field('API Key').value).toBe('')
++    expect(fetcher.mock.calls[0][0]).toBe('/api/auth/api-key/authorize')
++    expect(fetcher.mock.calls[0][1]).toMatchObject({ method: 'POST', credentials: 'omit', redirect: 'error' })
++    expect(runtime.complete.mock.calls[0][0]).toContain('code=' + code)
++    expect(runtime.complete.mock.calls[0][0]).not.toContain(fixture)
++  })
++})
+diff --git a/server/src/pages/account/ApiKeysDialog.tsx b/server/src/pages/account/ApiKeysDialog.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c4d79e3fa225adf9df03b608d6a9517343fbc41
+--- /dev/null
++++ b/server/src/pages/account/ApiKeysDialog.tsx
+@@ -0,0 +1,140 @@
++import { useEffect, useRef, useState } from 'hono/jsx'
++import Dialog from './Dialog'
++import { request } from './auth'
++import { PortalLocale } from './i18n'
++
++interface Grant { clientId: string; scopes: string[] }
++interface Key {
++  id: string; name: string; suffix: string; kind: 'login' | 'access'; status: 'active' | 'disabled'; generation: number;
++  grants: Grant[]; expiresAt: number | null; lastUsedAt: number | null; lastClientId: string | null
++}
++interface Directory {
++  apps: { clientId: string; name: string; access: string[] }[]; keys: Key[];
++  events: { keyId: string; action: string; clientId: string | null; createdAt: number }[];
++  passwordRequired: boolean; otpRequired: boolean; canCreate: boolean
++}
++type Action = 'create' | 'rotate' | 'enable' | 'disable' | 'revoke'
++type Challenge = { challenge: string; required: string[] }
++const path = '/account/api/keys'
++
++export default function ApiKeysDialog({ accessToken, locale, onClose }: {
++  accessToken: string; locale: PortalLocale; onClose: () => void
++}) {
++  const tr = (zh: string, en: string) => locale === 'zh' ? zh : en
++  const labels = { create: tr('创建密钥', 'Create key'), rotate: tr('轮换', 'Rotate'), enable: tr('启用', 'Enable'),
++    disable: tr('停用', 'Disable'), revoke: tr('撤销', 'Revoke') }
++  const kinds = { login: tr('登录', 'Login'), access: tr('仅 API 调用', 'API access only') }
++  const events: Record<string, string> = { ...kinds, created: labels.create, rotated: labels.rotate,
++    enabled: labels.enable, disabled: labels.disable, revoked: labels.revoke }
++  const [data, setData] = useState<Directory | null>(null)
++  const [action, setAction] = useState<Action | null>(null)
++  const [key, setKey] = useState<Key | null>(null)
++  const [access, setAccess] = useState(false)
++  const [all, setAll] = useState(false)
++  const [challenge, setChallenge] = useState<Challenge | null>(null)
++  const [secret, setSecret] = useState('')
++  const [busy, setBusy] = useState(false)
++  const [error, setError] = useState('')
++  const lock = useRef(false)
++  const headers = { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/json' }
++  const time = (ms: number) => new Date(ms).toLocaleString(locale)
++  const appName = (client: string) => data?.apps.find((a) => a.clientId === client)?.name || client
++  const load = async () => {
++    setData(null)
++    try { setData(await request<Directory>(path, { headers })) }
++    catch { setError(tr('无法读取密钥，请重新登录后再试。', 'Could not load keys. Sign in again.')) }
++  }
++  useEffect(() => { void load() }, [])
++  const choose = (next: Action | null, target: Key | null = null) => {
++    setAction(next); setKey(target); setError(''); setChallenge(null); setAccess(false); setAll(false); setSecret('')
++  }
++  const submit = async (event: Event) => {
++    event.preventDefault()
++    if (lock.current || !action || !data) return
++    const form = new FormData(event.currentTarget as HTMLFormElement)
++    const fields: Record<string, unknown> = challenge ? { challenge: challenge.challenge } : { action, id: key?.id, generation: key?.generation }
++    if (action === 'create' && !challenge) {
++      const grants = data.apps.flatMap((app, i) => {
++        if (!access) return all || form.has('app-' + i) ? [{ clientId: app.clientId, scopes: ['openid', 'profile'] }] : []
++        const scopes = form.getAll('scope-' + i).map(String)
++        return scopes.length ? [{ clientId: app.clientId, scopes }] : []
++      })
++      if (!grants.length && !all) { setError(tr('请选择应用和权限。', 'Choose an app and permissions.')); return }
++      const days = Number(form.get('days'))
++      Object.assign(fields, { name: form.get('name'), kind: access ? 'access' : 'login',
++        grants, expiresAt: days ? Date.now() + days * 86400000 : null })
++    }
++    for (const name of ['password', 'otp', 'emailCode', 'smsCode']) if (form.has(name)) fields[name] = form.get(name)
++    lock.current = true; setBusy(true); setError('')
++    try {
++      const result = await request<Challenge | { apiKey?: string; id: string }>(path + (challenge ? '/confirm' : ''), {
++        method: 'POST', headers, body: JSON.stringify(fields), redirect: 'error',
++      })
++      if ('challenge' in result) {
++        if (!result.challenge || !Array.isArray(result.required) || !result.required.length ||
++          !result.required.every((n) => ['emailCode', 'smsCode'].includes(n))) throw new Error('INVALID_CHALLENGE')
++        setChallenge(result); return
++      }
++      if (!result.id || ((action === 'create' || action === 'rotate') && !/^nak_live_[\w-]{43}$/.test(result.apiKey ?? ''))) throw new Error('INVALID_RESULT')
++      choose(null)
++      if (result.apiKey) setSecret(result.apiKey)
++      else await load()
++    } catch { setError(tr('操作未确认。请检查验证码、密码和有效期，或重新打开列表核对状态。', 'Not confirmed. Check credentials and expiry or reopen the list to verify status.')) }
++    finally { lock.current = false; setBusy(false) }
++  }
++  const proof = action === 'create' || action === 'enable' || action === 'rotate'
++  const button = (op: Action, item: Key) => <button type='button' class='btn' onClick={() => choose(op, item)}>{labels[op]}</button>
++  return <Dialog title={tr('API 密钥', 'API keys')} locale={locale} busy={busy} onClose={onClose} danger={action === 'revoke'}>
++    {error && <p role='alert' class='error-inline'>{error}</p>}
++    {secret ? <>
++      <p role='status'>{tr('只显示这一次。请将密钥保存到密码管理器。', 'Shown only once. Save this key in a password manager.')}</p>
++      <code class='secret-value'>{secret}</code>
++      <div class='form-actions'><button class='btn primary' onClick={() => { choose(null); void load() }}>{tr('已保存', 'Saved')}</button></div>
++    </> : !data ? !error && <p role='status'>{tr('正在读取…', 'Loading…')}</p> : !action ? <>
++      <p class='muted'>{tr('登录密钥只用于身份验证。自动化任务请选「仅 API 调用」。', 'Use login keys for identity, API-only keys for automation.')}</p>
++      <div class='form-actions'><button class='btn primary' disabled={!data.canCreate || !data.apps.length || data.keys.length >= 20}
++        onClick={() => choose('create')}>{labels.create}</button></div>
++      {!data.canCreate && <p>{tr('请先设置密码或验证邮箱。', 'Set a password or verify your email first.')}</p>}
++      {!data.apps.length && <p>{tr('暂无可使用密钥的应用。', 'No eligible apps.')}</p>}
++      <ul class='session-list'>{data.keys.map((item) => {
++        const expired = item.expiresAt !== null && item.expiresAt <= Date.now()
++        return <li class='key-row' key={item.id}><strong>{item.name} · …{item.suffix}</strong>
++          <p>{kinds[item.kind]} · {expired ? tr('已过期', 'Expired') : item.status === 'disabled' ? tr('已停用', 'Disabled') : tr('使用中', 'Active')}</p>
++          {item.grants.map((grant) => <p class='muted' key={grant.clientId}>{appName(grant.clientId)} · {grant.scopes.join(' ')}</p>)}
++          <p class='muted'>{tr('到期：', 'Expires: ')}{item.expiresAt ? time(item.expiresAt) : tr('永久', 'Never')}</p>
++          <p class='muted'>{tr('最近使用：', 'Last used: ')}{item.lastUsedAt ? time(item.lastUsedAt) + ' · ' + appName(item.lastClientId!) : '—'}</p>
++          <div class='form-actions'>{!expired && (item.status === 'active' ? <>{button('rotate', item)}{button('disable', item)}</> : button('enable', item))}{button('revoke', item)}</div>
++        </li>
++      })}</ul>
++      {!!data.events.length && <details><summary>{tr('最近活动', 'Recent activity')}</summary>
++        {data.events.map((e, i) => <p key={i} class='muted'>{time(e.createdAt)} · {data.keys.find((k) => k.id === e.keyId)?.name || e.keyId.slice(0, 8)} · {events[e.action]} {e.clientId && appName(e.clientId)}</p>)}
++      </details>}
++    </> : <form key={challenge?.challenge || action} onSubmit={submit} method='post' autoComplete='off'>
++      <strong>{labels[action]} {key?.name}</strong>
++      {challenge ? challenge.required.map((name) => <label class='field' key={name}>
++        {name === 'emailCode' ? tr('邮箱验证码', 'Email code') : tr('短信验证码', 'SMS code')}
++        <input required name={name} autoComplete='one-time-code' inputMode='numeric' pattern='[0-9]{6}' /></label>) : <>
++        {action === 'create' && <>
++          <label class='field'>{tr('名称', 'Name')}<input name='name' maxLength={60} required /></label>
++          <label class='field'>{tr('用途', 'Purpose')}<select class='inline-input' onChange={(e) => { setAccess((e.target as HTMLSelectElement).value === 'access'); setAll(false) }}>
++            <option value='login'>{kinds.login}</option><option value='access'>{kinds.access}</option>
++          </select></label>
++          <label class='field'>{tr('有效期', 'Lifetime')}<select class='inline-input' name='days'>
++            {[30, 7, 90, 365, 0].map((d) => <option key={d} value={String(d)}>{d ? d + tr(' 天', ' days') : tr('永久，直到撤销', 'Until revoked')}</option>)}
++          </select></label>
++          {!access && <label class='recovery-check'><input type='checkbox' checked={all} onChange={(e) => setAll((e.target as HTMLInputElement).checked)} />
++            {tr('全部当前可用应用', 'All currently eligible apps')}</label>}
++          {access && !data.apps.some((a) => a.access.length) && <p>{tr('请先正常登录提供 API 权限的应用。', 'Sign in to an app offering API permissions first.')}</p>}
++          {data.apps.map((app, i) => access ? !!app.access.length && <div key={app.clientId}><strong>{app.name}</strong>
++            {app.access.map((s) => <label class='recovery-check' key={s}><input type='checkbox' name={'scope-' + i} value={s} />{s}</label>)}</div>
++            : <label key={app.clientId} class='recovery-check'><input type='checkbox' name={'app-' + i} disabled={all} />{app.name}</label>)}
++        </>}
++        {(action === 'revoke' || action === 'rotate') && <p class='danger-warning'>{tr('原密钥将永久失效。', 'The old key will stop working permanently.')}</p>}
++        {proof && data.passwordRequired && <label class='field'>{tr('当前密码', 'Current password')}<input type='password' name='password' required autoComplete='current-password' /></label>}
++        {proof && data.otpRequired && <label class='field'>{tr('动态验证码', 'Authenticator code')}<input name='otp' required inputMode='numeric' pattern='[0-9]{6}' autoComplete='one-time-code' /></label>}
++      </>}
++      <div class='form-actions'><button type='button' disabled={busy} class='btn' onClick={() => choose(null)}>{tr('取消', 'Cancel')}</button>
++        <button type='submit' disabled={busy} class='btn primary'>{challenge ? tr('验证', 'Verify') : labels[action]}</button></div>
++    </form>}
++  </Dialog>
++}
+diff --git a/server/src/pages/account/ProfileActions.tsx b/server/src/pages/account/ProfileActions.tsx
+index 65eca8884ea0abbf7c902c2e369d922daf1a5203..b7b6604492796a827bcbcce811d4e2dbb5190b55 100644
+--- a/server/src/pages/account/ProfileActions.tsx
++++ b/server/src/pages/account/ProfileActions.tsx
+@@ -15,10 +15,11 @@ interface Props {
+   openRecovery?: () => void
+   openSessions: () => void
+   openActivity: () => void
++  openKeys: () => void
+ }
+ 
+ export default function ProfileActions({
+-  user, accessToken, initialSocial, locale, busy, openSecurity, openPasskey, openRecovery, openSessions, openActivity,
++  user, accessToken, initialSocial, locale, busy, openSecurity, openPasskey, openRecovery, openSessions, openActivity, openKeys,
+ }: Props) {
+   const t = portalText[locale]
+   const action = (icon: string, label: string, open: () => void, recommended = false) => (
+@@ -56,6 +57,7 @@ export default function ProfileActions({
+         {action('shield', user.otpEnabled ? t.disableOtp : t.enableOtp,
+           () => openSecurity(user.otpEnabled ? 'otp-disable' : 'otp-enable'), user.otpEnabled === false)}
+         {action('password', t.changePassword, () => openSecurity('password'))}
++        {action('key', locale === 'zh' ? '管理 API 密钥' : 'Manage API keys', openKeys)}
+         {openPasskey && action('key', t.managePasskey, openPasskey)}
+         {openRecovery && action('recovery', t.manageRecoveryCode, openRecovery)}
+         {action('devices', t.manageSessions, openSessions)}
+diff --git a/server/src/pages/account/auth.ts b/server/src/pages/account/auth.ts
+index dee7ada011f40076a3252d6df3c13de7aa083e6d..6e01ec4f6ec7cb652c748b28eb76527f01f78ec7 100644
+--- a/server/src/pages/account/auth.ts
++++ b/server/src/pages/account/auth.ts
+@@ -12,6 +12,7 @@ export interface SocialProvider {
+ export interface SocialStatus { canManage: boolean; otpRequired?: boolean; providers: SocialProvider[] }
+ 
+ export interface Profile {
++  keyExpiresAt?: number;
+   authId: string;
+   email: string | null;
+   emailVerified: boolean;
+diff --git a/server/src/pages/account/portal.css b/server/src/pages/account/portal.css
+index a7c0ad83059059e5f9eeec197382d740cc9dc5bc..fa47bf965e3a4b6837e83e8713854b3dbd93f238 100644
+--- a/server/src/pages/account/portal.css
++++ b/server/src/pages/account/portal.css
+@@ -95,7 +95,9 @@ html:has(.naccount) { background: #06080d; color-scheme: dark; }
+ .naccount .danger-dialog { border-top: 2px solid var(--red); }
+ .naccount :is(.danger-dialog h2, .danger-warning) { color: var(--danger-text); }
+ .naccount .otp-setup { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+-.naccount .secret-value { display: block; padding: 12px; margin: 12px 0; background: var(--surface); user-select: all; }
++.naccount .secret-value { display: block; padding: 12px; margin: 12px 0; background: var(--surface); user-select: all; overflow-wrap: anywhere; }
++.naccount .key-row { padding: 12px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
++.naccount .key-row .form-actions { margin-top: 10px; }
+ .naccount .recovery-check { display: flex; align-items: center; gap: 10px; margin: 16px 0; }
+ .naccount .recovery-check input { width: 18px; height: 18px; accent-color: var(--yellow); }
+ .naccount .session-list {
+diff --git a/server/src/pages/blocks/ApiKeySignIn.tsx b/server/src/pages/blocks/ApiKeySignIn.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..47b5c1b75c57c0abdb0859f0ba0a64dff11d0df3
+--- /dev/null
++++ b/server/src/pages/blocks/ApiKeySignIn.tsx
+@@ -0,0 +1,50 @@
++import { useEffect, useRef, useState } from 'hono/jsx'
++import { PrimaryButton, SecondaryButton, SubmitError } from 'pages/components'
++import { handleAuthorizeStep } from 'pages/tools/request'
++import { useAuthRuntime } from 'pages/tools/authRuntime'
++import type { SignInProps } from './SignIn'
++
++export default function ApiKeySignIn({ params, locale, onSwitchView }: Pick<SignInProps, 'params' | 'locale' | 'onSwitchView'>) {
++  const zh = locale === 'zh'
++  const runtime = useAuthRuntime()
++  const [open, setOpen] = useState(false)
++  const [busy, setBusy] = useState(false)
++  const [error, setError] = useState<string | null>(null)
++  const input = useRef<HTMLInputElement>(null)
++  const pending = useRef<AbortController | null>(null)
++  useEffect(() => () => pending.current?.abort(), [])
++  useEffect(() => { if (open) input.current?.focus() }, [open])
++  const submit = async (event: Event) => {
++    event.preventDefault()
++    if (!input.current || pending.current) return
++    const apiKey = input.current.value.trim()
++    input.current.value = ''
++    const controller = new AbortController()
++    pending.current = controller
++    setBusy(true); setError(null)
++    const timeout = setTimeout(() => controller.abort(), 15000)
++    try {
++      const res = await fetch('/api/auth/api-key/authorize', {
++        method: 'POST', cache: 'no-store', credentials: 'omit', redirect: 'error', signal: controller.signal,
++        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...params, apiKey }),
++      })
++      if (!res.ok) throw new Error('DENIED')
++      const body = await res.json() as { code: string; state: string; redirectUri: string }
++      if (body.state !== params.state || body.redirectUri !== params.redirectUri || !/^nakc_[\w-]{43}$/.test(body.code)) throw new Error('INVALID_RESPONSE')
++      if (!controller.signal.aborted) handleAuthorizeStep(body, locale, onSwitchView, runtime)
++    } catch {
++      setError(zh ? '登录失败，请检查密钥、应用授权和有效期。' : 'Check the key, its expiry and access to this app.')
++    } finally { clearTimeout(timeout); pending.current = null; setBusy(false) }
++  }
++  const title = zh ? '使用 API 密钥登录' : 'Sign in with an API key'
++  return open ? <form class='flex flex-col gap-2' onSubmit={submit} autoComplete='off' method='post'>
++    <label class='flex flex-col gap-2'>API Key
++      <input ref={input} type='password' autoComplete='off' required maxLength={64} placeholder='nak_live_…'
++        class='p-2 rounded-lg border border-secondaryButtonBorderColor bg-secondaryButtonColor text-secondaryButtonLabelColor' />
++    </label>
++    <p class='text-sm'>{zh ? '仅登录当前应用，不保持登录状态。' : 'This app only. No persistent session.'}</p>
++    <SubmitError error={error} />
++    <PrimaryButton type='submit' title={title} isLoading={busy} />
++    <SecondaryButton title={zh ? '取消' : 'Cancel'} disabled={busy} onClick={() => { setError(null); setOpen(false) }} />
++  </form> : <SecondaryButton title={title} onClick={() => setOpen(true)} />
++}
+diff --git a/server/src/pages/blocks/SignIn.tsx b/server/src/pages/blocks/SignIn.tsx
+index 4781e2f4b141cc51f066d1a8a3251b37d58dd398..d2e6079ed4b2e90a0b635a6121555f93e13229b5 100644
+--- a/server/src/pages/blocks/SignIn.tsx
++++ b/server/src/pages/blocks/SignIn.tsx
+@@ -10,6 +10,7 @@ import {
+ import { signIn } from 'pages/tools/locale'
+ import { AuthorizeParams } from 'pages/tools/param'
+ import EmailField from 'pages/components/vanilla/EmailField'
++import ApiKeySignIn from './ApiKeySignIn'
+ import { bannerModel } from 'models'
+ 
+ export interface SignInProps {
+@@ -203,6 +204,9 @@ const SignIn = ({
+           </section>
+         )}
+       </form>
++      {params.policy === 'sign_in_or_sign_up' && params.codeChallengeMethod === 'S256' && !params.org &&
++        params.redirectUri.startsWith('https://') && params.scope.split(' ').filter((s) => s !== 'offline_access').sort().join(' ') === 'openid profile' &&
++        <ApiKeySignIn params={params} locale={locale} onSwitchView={onSwitchView} />}
+       {initialProps.allowPasskey && (
+         <SecondaryButton
+           title={signIn.withPasskey[locale]}
+diff --git a/server/src/router.tsx b/server/src/router.tsx
+index 92bf8057a2b85d5413f75286a7dfe1bd3fc8fd79..ac8fe5149f1633d33507b057ffe4f83787aaea49 100644
+--- a/server/src/router.tsx
++++ b/server/src/router.tsx
+@@ -12,6 +12,7 @@ import {
+ } from 'configs'
+ import { loggerUtil } from 'utils'
+ import accountRoute from 'routes/account'
++import apiKeyRoute from 'routes/apiKey'
+ import loomEnrollmentRoute from 'routes/loomEnrollment'
+ import hostedVaultRoute from 'routes/hostedVault'
+ import appDirectoryRoute from 'routes/appDirectory'
+@@ -30,7 +31,7 @@ export const loadRouters = (app: Hono<typeConfig.Context>) => {
+         LOG_LEVEL: logLevel, ENVIRONMENT: environment,
+       } = env(c)
+       const sensitiveCallback = c.req.path.startsWith('/account') || c.req.path.startsWith('/api/loom/') ||
+-        c.req.path.startsWith('/api/vault/') || c.req.path.startsWith('/api/orch/') ||
++        c.req.path.startsWith('/api/vault/') || c.req.path.startsWith('/api/orch/') || c.req.path.startsWith('/api/auth/api-key/') ||
+         c.req.path === routeConfig.IdentityRoute.AuthorizeGitHub
+       if (!sensitiveCallback && (logLevel === loggerUtil.LoggerLevel.Info || environment === variableConfig.DefaultEnvironment.Development)) {
+         const loggerMiddleware = logger(loggerUtil.customLogger)
+@@ -120,6 +121,7 @@ export const loadRouters = (app: Hono<typeConfig.Context>) => {
+     '/',
+     otherRoute,
+   )
++  app.route('/', apiKeyRoute)
+   app.route('/', accountRoute)
+   app.route('/', loomEnrollmentRoute)
+   app.route('/', hostedVaultRoute)
+diff --git a/server/src/routes/apiKey.ts b/server/src/routes/apiKey.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6bc30e124bcd29870c4ea86d52481e5eb54ef7a8
+--- /dev/null
++++ b/server/src/routes/apiKey.ts
+@@ -0,0 +1,35 @@
++import { Hono } from 'hono'
++import { bodyLimit } from 'hono/body-limit'
++import { HTTPException } from 'hono/http-exception'
++import { typeConfig } from 'configs'
++import { authMiddleware } from 'middlewares'
++import * as keys from 'services/apiKeyManagement'
++import * as login from 'services/apiKeyLogin'
++
++const routes = new Hono<typeConfig.Context>()
++routes.onError((error, c) => {
++  const status = error instanceof HTTPException ? error.status : error instanceof SyntaxError ? 400 : 500
++  return c.json({ error: status === 429 ? 'API_KEY_RATE_LIMITED' : 'API_KEY_DENIED' }, status)
++})
++for (const path of ['/account/api/keys/*', '/api/auth/api-key/*']) {
++  routes.use(path, async (c, next) => {
++    c.header('Cache-Control', 'no-store')
++    c.header('Referrer-Policy', 'no-referrer')
++    if (c.req.url.includes('?') || c.env.PG_CONNECTION_STRING) throw new HTTPException(400)
++    await next()
++  }, bodyLimit({ maxSize: 16384 }), async (c, next) => {
++    if (c.req.method === 'POST') {
++      if (c.req.header('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json') throw new HTTPException(415)
++      const body = await c.req.json()
++      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HTTPException(400)
++    }
++    await next()
++  })
++}
++routes.get('/account/api/keys', authMiddleware.spaProfile, keys.list)
++routes.post('/account/api/keys', authMiddleware.spaProfile, keys.change)
++routes.post('/account/api/keys/confirm', authMiddleware.spaProfile, keys.confirm)
++routes.post('/api/auth/api-key/login', login.exchange('login'))
++routes.post('/api/auth/api-key/token', login.exchange('access'))
++routes.post('/api/auth/api-key/authorize', login.authorize)
++export default routes
+diff --git a/server/src/services/accountActor.ts b/server/src/services/accountActor.ts
+index 643f2a509494269b4e4260ecf5327821c26ea30f..b7fef6926060a88464aa3c52839980cf5dbd2056 100644
+--- a/server/src/services/accountActor.ts
++++ b/server/src/services/accountActor.ts
+@@ -20,7 +20,7 @@ export const actorWithApp = async (c: Context<typeConfig.Context>) => {
+   // NAccount's transactional binding contract is implemented and validated for Cloudflare D1.
+   if (c.env.PG_CONNECTION_STRING) throw denied()
+   const token = c.get('access_token_body')
+-  if (!token || !token.sub || token.impersonatedBy || !token.scope.split(' ').includes('profile')) throw denied()
++  if (!token || token.tokenType === 'api_key' || !token.sub || token.impersonatedBy || !token.scope.split(' ').includes('profile')) throw denied()
+   const verified = c.get('verified_access_user')
+   const [app, user] = await Promise.all([
+     portalClient(c, token.azp),
+diff --git a/server/src/services/accountProfile.ts b/server/src/services/accountProfile.ts
+index e82ed935d8de29bc89dc54d1d93d7063eb7044ae..2d9f39dafb156c936d22aaa9ebc1e82d4c041f1b 100644
+--- a/server/src/services/accountProfile.ts
++++ b/server/src/services/accountProfile.ts
+@@ -56,6 +56,12 @@ const buildProfileDto = (
+ })
+ 
+ export const profile = async (c: Context<typeConfig.Context>) => {
++  const verified = c.get('verified_access_user')
++  if (verified?.token.tokenType === 'api_key' && verified.token.azp === c.env.NACCOUNT_PORTAL_CLIENT_ID) {
++    const card = await readCard(c.env.DB, verified.user.id)
++    return c.json({ authId: verified.user.authId, nickname: card?.nickname, signature: card?.signature,
++      email: null, emailVerified: false, canEdit: false, canUsePolicies: false, keyExpiresAt: verified.token.exp * 1000 })
++  }
+   const { user, app } = await actorWithApp(c)
+   // The first portal render can include social status without a second bearer/portal lookup.
+   // Both reads use this request's validated actor; subsequent requests still validate afresh.
+diff --git a/server/src/services/accountSecurity.ts b/server/src/services/accountSecurity.ts
+index ae40951b00bfc3d86d676504bb40a15bb753cafa..435b0864886b37f2537b0762a1ed9bef5b2daa4f 100644
+--- a/server/src/services/accountSecurity.ts
++++ b/server/src/services/accountSecurity.ts
+@@ -123,6 +123,21 @@ interface Stored {
+   guard: string; payload: string; proofs: string; tokenHash: string; expiresAt: number; attempts: number; ready: number; used: number;
+ }
+ 
++export async function verifyCurrentCredentials(c: C, user: userModel.Record, caps: ReturnType<typeof capabilities>, body: Record<string, unknown>) {
++  let verifiedCurrentPassword = ''
++  if (user.password) {
++    const password = text(body.password)
++    if (!password || !user.email) fail()
++    const verified = await userService.verifySignIn(c, user.email!, (record) => (
++      record.id === user.id && !!record.password ? cryptoUtil.verifyPassword(password, record.password) : false
++    ))
++    if (verified.id !== user.id) fail()
++    verifiedCurrentPassword = password
++  }
++  if (caps.otpRequired) await consumeOtp(c, user.id, user.otpSecret, body.otp)
++  return verifiedCurrentPassword
++}
++
+ export async function start(c: C) {
+   const { user, app } = await actorWithApp(c)
+   const body = await c.req.json()
+@@ -136,17 +151,7 @@ export async function start(c: C) {
+     { bucket: 'ip:' + ipHash, maximum: 30, duration: 3600000 },
+     { bucket: 'cooldown:' + user.id, maximum: 1, duration: 30000 },
+   ])
+-  let verifiedCurrentPassword = ''
+-  if (user.password) {
+-    const password = text(body.password)
+-    if (!password || !user.email) fail()
+-    const verified = await userService.verifySignIn(c, user.email!, (record) => (
+-      record.id === user.id && !!record.password ? cryptoUtil.verifyPassword(password, record.password) : false
+-    ))
+-    if (verified.id !== user.id) fail()
+-    verifiedCurrentPassword = password
+-  }
+-  if (caps.otpRequired) await consumeOtp(c, user.id, user.otpSecret, body.otp)
++  const verifiedCurrentPassword = await verifyCurrentCredentials(c, user, caps, body)
+   let target = ''
+   const payload: Record<string, string> = {}
+   if (action === 'email') {
+diff --git a/server/src/services/apiKeyLogin.ts b/server/src/services/apiKeyLogin.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2bb46dba0833e9f473587cb1ae177d03dbb8a84d
+--- /dev/null
++++ b/server/src/services/apiKeyLogin.ts
+@@ -0,0 +1,82 @@
++import type { oauthDto } from 'dtos'
++import { jwtService } from 'services'
++import { digest } from './accountActor'
++import { enforceLimits } from './accountSecurity'
++import { C, deny, findKey, KeyRow, Kind, randomSecret, resolveGrant } from './apiKeyPolicy'
++
++async function authenticate(c: C, kind: Kind) {
++  const ip = await digest(c.req.header('CF-Connecting-IP') ?? 'local')
++  await enforceLimits(c, [{ bucket: 'key-login:' + ip, maximum: 60, duration: 60000 }])
++  const body = await c.req.json()
++  if (typeof body.apiKey !== 'string' || !/^nak_live_[A-Za-z0-9_-]{43}$/.test(body.apiKey)) deny()
++  if ((body.clientId !== undefined && typeof body.clientId !== 'string') ||
++    (body.scope !== undefined && typeof body.scope !== 'string')) deny(400)
++  const key = await findKey(c, 'secretHash', await digest(body.apiKey))
++  if (key.kind !== kind) deny()
++  return { body, key }
++}
++
++async function issue(c: C, key: KeyRow, grant: Awaited<ReturnType<typeof resolveGrant>>) {
++  const login = key.kind === 'login'
++  const iat = Math.floor(Date.now() / 1000)
++  const exp = Math.min(iat + 300, iat + Number(c.env.SPA_ACCESS_TOKEN_EXPIRES_IN || 300),
++    key.expiresAt === null ? Infinity : Math.floor(key.expiresAt / 1000))
++  if (!Number.isSafeInteger(exp) || exp <= iat) deny()
++  const scope = grant.scopes.join(' ')
++  const common = { iss: c.env.AUTH_SERVER_URL, sub: key.authId, aud: grant.audience, azp: grant.clientId,
++    amr: ['api_key'], iat, exp }
++  const access = await jwtService.signWithKid(c, { ...common, jti: crypto.randomUUID(), scope,
++    tokenType: login ? 'api_key' : 'api_key_access', keyId: key.id, generation: key.generation,
++    securityVersion: key.securityVersion }, login ? 'JWT' : 'naccount-api-key+jwt')
++  const identity = login ? await jwtService.signWithKid(c, { ...common, auth_time: iat }) : undefined
++  const now = Date.now()
++  const marked = await c.env.DB.prepare(`UPDATE naccount_api_key SET lastUsedAt=?,lastClientId=?
++    WHERE id=? AND generation=? AND grants=? AND status='active' AND (expiresAt IS NULL OR expiresAt>?)
++    AND EXISTS(SELECT 1 FROM user WHERE id=? AND securityVersion=? AND isActive=1 AND deletedAt IS NULL)`)
++    .bind(now, grant.clientId, key.id, key.generation, key.grants, now, key.userId, key.securityVersion).run()
++  if (!marked.meta.changes || now >= exp * 1000) deny()
++  c.header('Cache-Control', 'no-store')
++  return c.json({ access_token: access, ...(identity ? { id_token: identity } : {}), token_type: 'Bearer',
++    scope, expires_in: exp - iat, expires_on: exp, not_before: iat, client_id: grant.clientId })
++}
++
++export const exchange = (kind: Kind) => async (c: C) => {
++  const { key, body } = await authenticate(c, kind)
++  if (Object.keys(body).some((k) => !['apiKey', 'clientId', 'scope'].includes(k))) deny(400)
++  return issue(c, key, await resolveGrant(c, key, body.clientId, body.scope))
++}
++
++export async function authorize(c: C) {
++  const { key, body } = await authenticate(c, 'login')
++  const { clientId, redirectUri, state, codeChallenge, scope } = body
++  if (body.responseType !== 'code' || body.policy !== 'sign_in_or_sign_up' || body.org ||
++    body.codeChallengeMethod !== 'S256' || typeof codeChallenge !== 'string' || !/^[\w-]{43}$/.test(codeChallenge) ||
++    typeof clientId !== 'string' || !clientId || typeof redirectUri !== 'string' || !redirectUri.startsWith('https://') ||
++    typeof state !== 'string' || !state || state.length > 1024 || !scope) deny(400)
++  // Clients may ask for offline_access by default. Explicitly downscope: never create refresh state.
++  const grant = await resolveGrant(c, key, clientId, scope.split(' ').filter((s: string) => s !== 'offline_access').join(' '))
++  if (!grant.redirects.includes(redirectUri)) deny()
++  const code = randomSecret('nakc_')
++  const db = c.env.DB
++  await db.prepare('DELETE FROM naccount_api_key_code WHERE expiresAt<=?').bind(Date.now()).run()
++  await db.prepare(`INSERT INTO naccount_api_key_code(codeHash,keyId,generation,clientId,redirectUri,challenge,expiresAt)
++    VALUES(?,?,?,?,?,?,?)`).bind(await digest(code), key.id, key.generation, clientId, redirectUri, codeChallenge, Date.now() + 60000).run()
++  return c.json({ code, redirectUri, state })
++}
++
++// Never put these codes in the ordinary identity KV: they cannot be used for MFA, policies or SSO.
++export async function redeem(c: C, dto: oauthDto.PostTokenAuthCodeDto) {
++  c.header('Cache-Control', 'no-store')
++  if (!/^[a-zA-Z0-9._~-]{43,128}$/.test(dto.codeVerifier) || !dto.redirectUri || c.env.PG_CONNECTION_STRING) deny()
++  const record = await c.env.DB.prepare(`DELETE FROM naccount_api_key_code
++    WHERE codeHash=? AND challenge=? AND redirectUri=? AND (? IS NULL OR clientId=?) AND expiresAt>?
++    RETURNING keyId,generation,clientId`)
++    .bind(await digest(dto.code), await digest(dto.codeVerifier), dto.redirectUri, dto.clientId ?? null, dto.clientId ?? null, Date.now())
++    .first<{ keyId: string; generation: number; clientId: string }>()
++  if (!record) deny()
++  const key = await findKey(c, 'id', record.keyId)
++  if (key.kind !== 'login' || key.generation !== record.generation) deny()
++  const grant = await resolveGrant(c, key, record.clientId)
++  if (!grant.redirects.includes(dto.redirectUri)) deny()
++  return issue(c, key, grant)
++}
+diff --git a/server/src/services/apiKeyManagement.ts b/server/src/services/apiKeyManagement.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1bdbdbd44f70d66a4e609ce4d992b8a8843c0aed
+--- /dev/null
++++ b/server/src/services/apiKeyManagement.ts
+@@ -0,0 +1,131 @@
++import { emailService, smsService } from 'services'
++import { actorWithApp, digest } from './accountActor'
++import { capabilities, emailReady, enforceLimits, smsReady, verifyCurrentCredentials } from './accountSecurity'
++import { C, deny, Grant, grantsFor, Kind, randomSecret, targets } from './apiKeyPolicy'
++
++type Owner = Awaited<ReturnType<typeof actorWithApp>>
++type Intent = { action: 'create'; kind: Kind; name: string; grants: Grant[]; expiresAt: number | null }
++  | { action: 'rotate' | 'enable'; id: string; generation: number }
++const guard = ({ user, app }: Owner, c: C) => digest(JSON.stringify([user.securityVersion, user.password,
++  user.email, user.emailVerified, user.otpSecret, user.otpVerified, user.mfaTypes, user.smsPhoneNumber,
++  user.smsPhoneNumberVerified, capabilities(c, user, app)]))
++
++export async function list(c: C) {
++  const { user, app } = await actorWithApp(c)
++  const [apps, keys, events] = await Promise.all([
++    targets(c, user),
++    c.env.DB.prepare(`SELECT id,name,kind,suffix,status,createdAt,expiresAt,lastUsedAt,lastClientId,grants,generation
++      FROM naccount_api_key WHERE userId=? AND status<>'revoked' ORDER BY createdAt DESC`).bind(user.id).all<{ grants: string }>(),
++    c.env.DB.prepare(`SELECT keyId,action,clientId,createdAt FROM naccount_api_key_event
++      WHERE userId=? ORDER BY id DESC LIMIT 30`).bind(user.id).all(),
++  ])
++  const caps = capabilities(c, user, app)
++  return c.json({ apps: apps.map(({ clientId, name, login, access }) => ({ clientId, name, login, access })),
++    keys: keys.results.map((row) => ({ ...row, grants: JSON.parse(row.grants) })), events: events.results,
++    passwordRequired: caps.passwordRequired, otpRequired: caps.otpRequired,
++    canCreate: !!user.password || !!(user.email && user.emailVerified && emailReady(c)) })
++}
++
++async function apply(c: C, { user }: Owner, intent: Intent) {
++  const now = Date.now()
++  const version = user.securityVersion ?? 0
++  const owner = 'EXISTS(SELECT 1 FROM user WHERE id=? AND securityVersion=? AND isActive=1 AND deletedAt IS NULL)'
++  const id = intent.action === 'create' ? crypto.randomUUID() : intent.id
++  const secret = intent.action === 'enable' ? null : randomSecret('nak_live_')
++  const hash = secret && await digest(secret)
++  const suffix = secret?.slice(-4)
++  const db = c.env.DB
++  let result
++  if (intent.action === 'create') {
++    if (intent.expiresAt !== null && intent.expiresAt <= now) deny(409)
++    const grants = await grantsFor(c, user, intent.kind, intent.grants)
++    if (JSON.stringify(grants) !== JSON.stringify(intent.grants)) deny(409)
++    result = await db.prepare(`INSERT INTO naccount_api_key(id,userId,securityVersion,name,kind,grants,secretHash,suffix,createdAt,expiresAt)
++      SELECT ?,?,?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM naccount_api_key WHERE userId=? AND status<>'revoked')<20 AND ` + owner)
++      .bind(id, user.id, version, intent.name, intent.kind, JSON.stringify(grants), hash, suffix, now, intent.expiresAt,
++        user.id, user.id, version).run()
++  } else {
++    const rotate = intent.action === 'rotate'
++    result = await db.prepare(`UPDATE naccount_api_key SET generation=generation+1,` +
++      (rotate ? 'secretHash=?,suffix=?,lastUsedAt=NULL,lastClientId=NULL' : "status='active'") +
++      ` WHERE id=? AND userId=? AND securityVersion=? AND generation=? AND status=? AND (expiresAt IS NULL OR expiresAt>?) AND ` + owner)
++      .bind(...(rotate ? [hash, suffix] : []), id, user.id, version, intent.generation, rotate ? 'active' : 'disabled', now, user.id, version).run()
++  }
++  if (!result.meta.changes) deny(409)
++  return c.json({ id, ...(secret ? { apiKey: secret } : {}) })
++}
++
++export async function change(c: C) {
++  const context = await actorWithApp(c)
++  const { user, app } = context
++  const body = await c.req.json()
++  const { action, id, generation } = body
++  const allowed = action === 'create' ? ['action', 'name', 'kind', 'grants', 'expiresAt', 'password', 'otp']
++    : ['action', 'id', 'generation', 'password', 'otp']
++  if (Object.keys(body).some((k) => !allowed.includes(k))) deny(400)
++  if (action === 'disable' || action === 'revoke') {
++    if (typeof id !== 'string' || !Number.isSafeInteger(generation)) deny(400)
++    const result = await c.env.DB.prepare(`UPDATE naccount_api_key SET generation=generation+1,` +
++      (action === 'disable' ? "status='disabled'" : "status='revoked',secretHash=NULL") +
++      ` WHERE userId=? AND id=? AND generation=? AND status<>'revoked' AND (?='revoke' OR status='active')`)
++      .bind(user.id, id, generation, action).run()
++    if (!result.meta.changes) deny(409)
++    return c.json({ id })
++  }
++  let intent: Intent
++  if (action === 'create') {
++    const { name, kind, expiresAt } = body
++    if (typeof name !== 'string' || !name.trim() || name.length > 60 || /[\x00-\x1f]/.test(name) ||
++      (expiresAt !== null && (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() || expiresAt > 8640000000000000))) deny(400)
++    if (Array.isArray(body.grants) && body.grants.some((item: unknown) => !item || typeof item !== 'object' ||
++      Object.keys(item).some((k) => k !== 'clientId' && k !== 'scopes'))) deny(400)
++    intent = { action, name: name.trim(), kind, expiresAt, grants: await grantsFor(c, user, kind, body.grants) }
++  } else if ((action === 'rotate' || action === 'enable') && typeof id === 'string' && Number.isSafeInteger(generation)) {
++    intent = { action, id, generation }
++  } else deny(400)
++  const caps = capabilities(c, user, app)
++  const email = !user.password || caps.emailRequired
++  if (email && (!user.email || !user.emailVerified || !emailReady(c))) deny(403)
++  if (caps.smsRequired && (!user.smsPhoneNumber || !user.smsPhoneNumberVerified || !smsReady(c))) deny(403)
++  const ip = await digest(c.req.header('CF-Connecting-IP') ?? 'local')
++  await enforceLimits(c, [{ bucket: 'key-owner:' + user.id, maximum: 12, duration: 3600000 },
++    { bucket: 'key-ip:' + ip, maximum: 40, duration: 3600000 }])
++  await verifyCurrentCredentials(c, user, caps, body)
++  if (!email && !caps.smsRequired) return apply(c, context, intent)
++  await enforceLimits(c, [{ bucket: 'cooldown:' + user.id, maximum: 1, duration: 30000 }])
++  const challenge = crypto.randomUUID()
++  const proofs: Record<string, string> = {}
++  if (email) {
++    const code = await emailService.sendChangeEmailVerificationCode(c, user.email!, user.locale, user.orgSlug)
++    if (!code) deny(503)
++    proofs.emailCode = await digest(challenge + ':emailCode:' + code)
++  }
++  if (caps.smsRequired) {
++    const code = await smsService.sendSmsMfa(c, user.smsPhoneNumber!, user.locale)
++    if (!code) deny(503)
++    proofs.smsCode = await digest(challenge + ':smsCode:' + code)
++  }
++  await c.env.DB.prepare('DELETE FROM naccount_api_key_proof WHERE expiresAt<=?').bind(Date.now()).run()
++  await c.env.DB.prepare('INSERT INTO naccount_api_key_proof(id,userId,guard,intent,proofs,expiresAt) VALUES(?,?,?,?,?,?)')
++    .bind(challenge, user.id, await guard(context, c), JSON.stringify(intent), JSON.stringify(proofs), Date.now() + 300000).run()
++  return c.json({ challenge, required: Object.keys(proofs) }, 202)
++}
++
++export async function confirm(c: C) {
++  const context = await actorWithApp(c)
++  const body = await c.req.json()
++  const id = body.challenge
++  if (typeof id !== 'string') deny(400)
++  const db = c.env.DB
++  const proof = await db.prepare(`UPDATE naccount_api_key_proof SET attempts=attempts+1
++    WHERE id=? AND userId=? AND guard=? AND attempts<5 AND expiresAt>? RETURNING proofs,intent`)
++    .bind(id, context.user.id, await guard(context, c), Date.now()).first<{ proofs: string; intent: string }>()
++  if (!proof) deny(409)
++  for (const [name, hash] of Object.entries(JSON.parse(proof.proofs))) {
++    if (typeof body[name] !== 'string' || !/^\d{6}$/.test(body[name]) || await digest(id + ':' + name + ':' + body[name]) !== hash) deny(403)
++  }
++  const consumed = await db.prepare('DELETE FROM naccount_api_key_proof WHERE id=? AND userId=? AND expiresAt>?')
++    .bind(id, context.user.id, Date.now()).run()
++  if (!consumed.meta.changes) deny(409)
++  return apply(c, context, JSON.parse(proof.intent))
++}
+diff --git a/server/src/services/apiKeyPolicy.ts b/server/src/services/apiKeyPolicy.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae488505fee3b8496e26576164736d7fda5516a9
+--- /dev/null
++++ b/server/src/services/apiKeyPolicy.ts
+@@ -0,0 +1,118 @@
++import type { Context } from 'hono'
++import { HTTPException } from 'hono/http-exception'
++import type { typeConfig } from 'configs'
++import type { userModel } from 'models'
++
++export type C = Context<typeConfig.Context>
++export function randomSecret(prefix: 'nak_live_' | 'nakc_') {
++  const bytes = crypto.getRandomValues(new Uint8Array(32))
++  return prefix + btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
++}
++export type Kind = 'login' | 'access'
++export interface Grant { clientId: string; appId: number; audience: string; scopes: string[] }
++export interface KeyRow {
++  id: string; userId: number; securityVersion: number; kind: Kind; grants: string; generation: number;
++  expiresAt: number | null; status: string; authId: string
++}
++export function deny(status: 400 | 401 | 403 | 409 | 503 = 401): never {
++  throw new HTTPException(status, { message: 'API_KEY_DENIED' })
++}
++export const validScopes = (scopes: unknown): scopes is string[] => Array.isArray(scopes) &&
++  scopes.length > 0 && scopes.length <= 32 && new Set(scopes).size === scopes.length &&
++  scopes.every((s) => typeof s === 'string' && /^[a-zA-Z0-9:._-]{1,80}$/.test(s))
++const loginScopes = ['openid', 'profile']
++const hasProfile = (raw: string) => {
++  try {
++    const scopes = raw.startsWith('[') ? JSON.parse(raw) : raw.split(/\s+/)
++    return Array.isArray(scopes) && loginScopes.every((s) => scopes.includes(s))
++  } catch { return false }
++}
++interface AppRow {
++  id: number; name: string; clientId: string; redirectUris: string; audience: string; delegationScopes: string;
++  schedulable: number; bound: string; consent: string | null; configured: string; useSystemMfaConfig: number;
++  requireEmailMfa: number; requireOtpMfa: number; requireSmsMfa: number; mfaTypes: string
++}
++
++// Explicit first-party registry only. Never infer a trust relationship from a name or URL.
++export async function targets(c: C, user: Pick<userModel.Record, 'id' | 'securityVersion'>) {
++  const portal = c.env.NACCOUNT_PORTAL_CLIENT_ID
++  if (!portal || c.env.PG_CONNECTION_STRING) deny(503)
++  const { results } = await c.env.DB.prepare(`SELECT a.id,a.name,a.clientId,a.redirectUris,a.useSystemMfaConfig,
++    a.requireEmailMfa,a.requireOtpMfa,a.requireSmsMfa,f.audience,f.delegationScopes,f.schedulable,
++    b.scopes AS bound,uc.scopes AS consent,u.mfaTypes,
++    (SELECT group_concat(s.name,' ') FROM app_scope x JOIN scope s ON x.scopeId=s.id
++      WHERE x.appId=a.id AND x.deletedAt IS NULL AND s.deletedAt IS NULL AND s.type='spa') AS configured
++    FROM app a JOIN user u ON u.id=? AND u.securityVersion=? AND u.isActive=1 AND u.deletedAt IS NULL
++    LEFT JOIN naccount_first_party_app f ON f.clientId=a.clientId
++    LEFT JOIN naccount_user_app_binding b ON b.appId=a.id AND b.clientId=a.clientId AND b.userId=u.id
++      AND b.securityVersion=u.securityVersion AND b.revokedAt IS NULL
++    LEFT JOIN user_app_consent uc ON uc.appId=a.id AND uc.userId=u.id AND uc.deletedAt IS NULL
++    WHERE a.isActive=1 AND a.deletedAt IS NULL AND a.type='spa'
++      AND (a.clientId=? OR (f.clientId IS NOT NULL AND b.userId IS NOT NULL)) ORDER BY a.id`)
++    .bind(user.id, user.securityVersion ?? 0, portal).all<AppRow>()
++  return results.flatMap((a) => {
++    const own = a.clientId === portal
++    const redirects = (a.redirectUris || '').split(',')
++    if (own && !redirects.includes(c.env.AUTH_SERVER_URL.replace(/\/$/, '') + '/account')) return []
++    if (!hasProfile(a.configured || '') || (!own && (!hasProfile(a.bound || '') ||
++      (c.env.ENABLE_USER_APP_CONSENT && !hasProfile(a.consent || ''))))) return []
++    // A static key is not an interactive second factor. Never satisfy enforced app MFA with it.
++    const enrollment = c.env.ENFORCE_ONE_MFA_ENROLLMENT ?? []
++    const missingEnrollment = enrollment.length > 0 && !enrollment.some((factor) => (a.mfaTypes || '').split(',').includes(factor))
++    const forced = a.useSystemMfaConfig
++      ? c.env.EMAIL_MFA_IS_REQUIRED || c.env.SMS_MFA_IS_REQUIRED || c.env.OTP_MFA_IS_REQUIRED || missingEnrollment
++      : a.requireEmailMfa || a.requireSmsMfa || a.requireOtpMfa
++    if (forced) return []
++    const api = !own && a.schedulable && a.audience ? (a.delegationScopes || '').split(/\s+/).filter((s) =>
++      s && !['openid', 'profile', 'offline_access', 'loom.bind'].includes(s)) : []
++    return [{ appId: a.id, name: own ? 'NAccount' : a.name, clientId: a.clientId, redirects,
++      audience: a.audience, login: loginScopes, access: validScopes(api) ? api : [] }]
++  })
++}
++
++export async function grantsFor(c: C, user: Pick<userModel.Record, 'id' | 'securityVersion'>, kind: Kind, selection: unknown) {
++  const apps = await targets(c, user)
++  const selected = selection === 'all' && kind === 'login' ? apps.map(({ clientId }) => ({ clientId })) : selection
++  if (!Array.isArray(selected) || !selected.length || selected.length > 32 || !['login', 'access'].includes(kind)) deny(400)
++  const seen = new Set<string>()
++  return selected.map((item): Grant => {
++    const app = apps.find((a) => a.clientId === item?.clientId)
++    if (!app || seen.has(app.clientId)) deny(400)
++    seen.add(app.clientId)
++    const scopes = item.scopes === undefined && kind === 'login' ? app.login : item.scopes
++    if (!validScopes(scopes) || scopes.some((s) => !app[kind].includes(s)) || (kind === 'login' && scopes.length !== 2)) deny(400)
++    return { clientId: app.clientId, appId: app.appId, audience: kind === 'login' ? app.clientId : app.audience, scopes }
++  })
++}
++
++export async function findKey(c: C, field: 'id' | 'secretHash', value: string) {
++  if (c.env.PG_CONNECTION_STRING) deny(503)
++  const key = await c.env.DB.prepare(`SELECT k.id,k.kind,k.grants,k.userId,k.generation,k.securityVersion,k.expiresAt,k.status,u.authId
++    FROM naccount_api_key k JOIN user u ON k.userId=u.id AND k.securityVersion=u.securityVersion
++    WHERE k.` + field + `=? AND u.isActive=1 AND u.deletedAt IS NULL AND k.status='active'
++    AND (k.expiresAt IS NULL OR k.expiresAt>?)`).bind(value, Date.now()).first<KeyRow>()
++  if (!key) deny()
++  return key
++}
++
++export async function resolveGrant(c: C, key: KeyRow, clientId?: string, scope?: string) {
++  const grants: Grant[] = JSON.parse(key.grants)
++  const target = clientId ?? (grants.length === 1 ? grants[0].clientId : c.env.NACCOUNT_PORTAL_CLIENT_ID)
++  const grant = grants.find((g) => g.clientId === target)
++  if (!grant || !validScopes(grant.scopes)) deny()
++  const app = (await targets(c, { id: key.userId, securityVersion: key.securityVersion }))
++    .find((a) => a.clientId === target && a.appId === grant.appId)
++  const scopes = scope === undefined ? grant.scopes : scope.split(' ')
++  if (!app || grant.audience !== (key.kind === 'login' ? target : app.audience) || !validScopes(scopes) ||
++    scopes.some((s) => !grant.scopes.includes(s) || !app[key.kind].includes(s)) ||
++    (key.kind === 'login' && scopes.length !== 2)) deny()
++  return { ...grant, scopes, redirects: app.redirects }
++}
++
++export async function checkKeyToken(c: C, token: typeConfig.AccessTokenBody) {
++  const portalRead = c.req.path === '/account/api/profile' && c.req.method === 'GET' && token.azp === c.env.NACCOUNT_PORTAL_CLIENT_ID
++  if ((!portalRead && c.req.path !== '/oauth2/v1/userinfo') || !token.keyId || token.aud !== token.azp) deny()
++  const key = await findKey(c, 'id', token.keyId)
++  if (key.kind !== 'login' || key.generation !== token.generation || key.authId !== token.sub) deny()
++  await resolveGrant(c, key, token.azp, token.scope)
++}
+diff --git a/server/src/services/jwt.ts b/server/src/services/jwt.ts
+index 00b1b49fed8d0d27d57a9c62e0b22e9ed2651992..a75b88d2d724360405f6bca21a8e64e3ec5312d6 100644
+--- a/server/src/services/jwt.ts
++++ b/server/src/services/jwt.ts
+@@ -14,6 +14,7 @@ import {
+ } from 'configs'
+ import { kvService } from 'services'
+ import { freshUser } from './accountEpoch'
++import { checkKeyToken } from './apiKeyPolicy'
+ import * as browserSession from './browserSession'
+ import {
+   cryptoUtil, loggerUtil,
+@@ -84,7 +85,7 @@ const loadSigningMaterial = async (c: Context<typeConfig.Context>) => {
+ 
+ export const signWithKid = async (
+   c: Context<typeConfig.Context>, payload: object,
+-  typ: 'JWT' | 'logout+jwt' | 'naccount-delegation+jwt' | 'loom-uplink+jwt' = 'JWT',
++  typ: 'JWT' | 'logout+jwt' | 'naccount-delegation+jwt' | 'loom-uplink+jwt' | 'naccount-api-key+jwt' = 'JWT',
+ ) => {
+   // Only this request shares signing material, including an in-flight or rejected load.
+   // The next request reads KV again so key rotation does not acquire a cache window.
+@@ -177,7 +178,7 @@ export const getAccessTokenBody = async (
+   const rawTokenType = (accessTokenBody as { tokenType?: string }).tokenType
+   if (
+     typeof accessTokenBody.scope !== 'string' ||
+-    (rawTokenType !== undefined && rawTokenType !== 'user' && rawTokenType !== 'service')
++    (rawTokenType !== undefined && rawTokenType !== 'user' && rawTokenType !== 'service' && rawTokenType !== 'api_key')
+   ) {
+     loggerUtil.triggerLogger(
+       context,
+@@ -188,6 +189,7 @@ export const getAccessTokenBody = async (
+   }
+ 
+   if (accessTokenBody.tokenType !== 'service') {
++    if (rawTokenType === 'api_key') await checkKeyToken(context, accessTokenBody)
+     const user = await freshUser(context, { authId: accessTokenBody.sub, securityVersion: accessTokenBody.securityVersion })
+     await browserSession.requireActive(context, user, accessTokenBody.browserSessionId)
+     // Request-local only, bound to this exact verified token object. Never reuse across requests.
