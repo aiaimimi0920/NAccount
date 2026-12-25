@@ -127,7 +127,14 @@ def server_config(source: Path, settings: dict) -> dict:
     upstream["kv_namespaces"] = [{"binding": "KV", "id": settings["kvId"]}]
     upstream["d1_databases"] = [{"binding": "DB", "database_name": settings["database"]["name"],
                                  "database_id": settings["database"]["id"], "migrations_dir": "./migrations/sqlite"}]
+    # NAccount's interactive login defaults. Respect explicit instance opt-outs.
+    upstream['vars'].update(ALLOW_PASSKEY_ENROLLMENT=True, ENABLE_MFA_REMEMBER_DEVICE=True)
     upstream["vars"].update(settings.get("vars", {}))
+    for key in ('ALLOW_PASSKEY_ENROLLMENT', 'ENABLE_MFA_REMEMBER_DEVICE'):
+        if type(upstream['vars'][key]) is not bool:
+            raise StackError(f'{key} must be a boolean')
+    if upstream['vars'].get('ENABLE_PASSWORDLESS_SIGN_IN') or 'manage_passkey' in upstream['vars'].get('BLOCKED_POLICIES', []):
+        upstream['vars']['ALLOW_PASSKEY_ENROLLMENT'] = False
     from portal import CLIENT_ID
     upstream['vars']['NACCOUNT_PORTAL_CLIENT_ID'] = CLIENT_ID
     upstream["vars"].update({"AUTH_SERVER_URL": settings["server"]["url"], "ENVIRONMENT": "prod"})

@@ -51,6 +51,24 @@ class DeploymentTests(unittest.TestCase):
             with self.assertRaises(StackError):
                 deploy.config(self.path, "all")
 
+    def test_interactive_login_defaults_and_overrides(self):
+        server = self.temp / 'server'
+        server.mkdir(exist_ok=True)
+        (server / 'wrangler.toml').write_text('[vars]\nALLOW_PASSKEY_ENROLLMENT=false\nENABLE_MFA_REMEMBER_DEVICE=false\n', encoding='utf-8')
+        def flags():
+            values = deploy.server_config(self.temp, self.settings)['vars']
+            return values['ALLOW_PASSKEY_ENROLLMENT'], values['ENABLE_MFA_REMEMBER_DEVICE']
+        self.assertEqual(flags(), (True, True))
+        self.settings['vars'].update(BLOCKED_POLICIES=['manage_passkey'])
+        self.assertEqual(flags(), (False, True))
+        self.settings['vars'].update(BLOCKED_POLICIES=[], ENABLE_PASSWORDLESS_SIGN_IN=True)
+        self.assertEqual(flags(), (False, True))
+        self.settings['vars'].update(ENABLE_PASSWORDLESS_SIGN_IN=False, ALLOW_PASSKEY_ENROLLMENT=False, ENABLE_MFA_REMEMBER_DEVICE=False)
+        self.assertEqual(flags(), (False, False))
+        self.settings['vars']['ENABLE_MFA_REMEMBER_DEVICE'] = 'false'
+        with self.assertRaises(deploy.StackError):
+            flags()
+
     def test_server_config_uses_owned_resources_and_preserves_defaults(self):
         server = self.temp / "server"
         server.mkdir()

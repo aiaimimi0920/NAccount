@@ -1,5 +1,9 @@
 # Cloudflare 部署与更新
 
+## 3.12.0：分步登录、通行密钥与邮箱验证
+
+按同 SHA 预检流程更新原实例，不新增迁移，不变更存储、域名或 OAuth 凭据。发布前后核对认证 Worker 现有 Google 和 GitHub 绑定，避免用普通变量覆盖已有的同名秘密。独立验证后检查登录方式、邮箱表单和语言切换。开关与验证范围见[交互登录默认值](#交互登录默认值)和[用户中心](../docs/USER_CENTER.md)。
+
 ## 3.11.2：用户中心与登录加载优化
 
 按同 SHA 预检流程更新原实例，不新增迁移，保留原域名、存储和密钥。独立验证两个 Worker 后，检查登录表单按需加载、应用目录首屏和长列表翻页。详见[用户中心](../docs/USER_CENTER.md)。
@@ -177,6 +181,12 @@ Wrangler assets.binding 声明检查，同时保留 provider assets 托管存在
 KV 三项关键材料和域名在前后核验，portal 发布强制只读配置。不会初始化管理员、改密码、清锁、
 重放旧任务或自动回滚。任何状态漂移失败关闭；迁移后的失败仍为 unknown。
 修复成功只证明配置与保全，不代替真实邮件、短信、OAuth 或用户登录验收。
+
+## 交互登录默认值
+
+认证服务生成配置默认启用 `ALLOW_PASSKEY_ENROLLMENT` 和 `ENABLE_MFA_REMEMBER_DEVICE`。两项均可通过实例 `vars` 显式设置布尔值 `false` 关闭，不接受字符串。启用 `ENABLE_PASSWORDLESS_SIGN_IN` 或在 `BLOCKED_POLICIES` 禁止 `manage_passkey` 时关闭通行密钥。无需新建表或批量修改历史邮箱状态。发布后检查 `/account/config` 的策略、在认证域创建并使用通行密钥、普通登录的记住设备选项，以及敏感操作仍要求重新验证。
+
+上述开关不配置 Google、GitHub 或短信服务。社交绑定的回调和凭据边界见 [OAuth 配置](../docs/USER_CENTER.md#oauth-配置)；联系人手机绑定还需要 `TWILIO_ACCOUNT_ID`、`TWILIO_AUTH_TOKEN` 和 `TWILIO_SENDER_NUMBER`。不可将令牌写入普通 vars、打包文件或日志。实际启用后分别用真实授权和短信回执验收。
 
 ## 3.2.0 用户中心与中文认证
 
