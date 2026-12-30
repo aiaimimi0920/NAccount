@@ -1,0 +1,3257 @@
+From 01aa798ab6116b0d08abf295d4820c1ac385a24b Mon Sep 17 00:00:00 2001
+From: aiaimimi0920 <153103332+aiaimimi0920@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 01:52:42 +0800
+Subject: [PATCH] perf(account): slim sign-in and portal bundles, consolidate
+ first reads and bound list rendering
+
+NAccount-Patch-Topic: user-portal
+---
+ .../__tests__/normal/account-latency.test.ts  | 137 +++++++++++--
+ .../__tests__/normal/account-profile.test.ts  |  23 ++-
+ server/src/configs/policy.ts                  |  13 ++
+ server/src/dtos/oauth.ts                      |  13 +-
+ server/src/pages/Main.tsx                     |   6 +-
+ server/src/pages/account/Account.test.tsx     |  82 ++++++--
+ server/src/pages/account/Account.tsx          |  63 +++---
+ .../src/pages/account/AccountLoading.test.tsx |  40 ++++
+ .../src/pages/account/ApiKeysDialog.test.tsx  |  94 ++++++++-
+ server/src/pages/account/ApiKeysDialog.tsx    |  91 +++++++--
+ .../src/pages/account/Applications.test.tsx   |  27 +++
+ server/src/pages/account/Applications.tsx     |  96 ++++-----
+ server/src/pages/account/AuthDialog.test.tsx  |  17 ++
+ server/src/pages/account/AuthDialog.tsx       |  24 ++-
+ server/src/pages/account/ConfirmRemoval.tsx   |  43 ++++
+ .../src/pages/account/DirectoryList.test.tsx  | 105 ++++++++++
+ server/src/pages/account/DirectoryList.tsx    |  53 +++++
+ server/src/pages/account/HostedVault.tsx      |  60 +++---
+ server/src/pages/account/Icons.tsx            |   2 +
+ server/src/pages/account/ProfileActions.tsx   |   7 +-
+ server/src/pages/account/SecurityDialog.tsx   |  11 +-
+ .../src/pages/account/SessionsDialog.test.tsx | 151 ++++++++++++--
+ server/src/pages/account/SessionsDialog.tsx   | 188 +++++++++++-------
+ server/src/pages/account/SocialAccounts.tsx   |  24 +--
+ server/src/pages/account/auth.test.ts         |   6 +
+ server/src/pages/account/auth.ts              |  55 ++---
+ server/src/pages/account/i18n.ts              |  28 ++-
+ server/src/pages/account/portal.css           |  12 +-
+ server/src/pages/account/request.ts           |  29 +++
+ server/src/pages/account/workspace.css        |  48 ++++-
+ server/src/pages/blocks/OtpSetup.test.tsx     |  69 ++++++-
+ server/src/pages/blocks/OtpSetup.tsx          | 110 ++++++----
+ server/src/pages/client.tsx                   |   7 +-
+ server/src/pages/tools/form.test.ts           |   3 +
+ server/src/pages/tools/form.ts                |  29 +--
+ server/src/pages/tools/param.ts               |   2 +-
+ server/src/pages/tools/passwordPolicy.ts      |   6 +
+ server/src/pages/views/OtpSetup.test.tsx      |  55 +++++
+ server/src/pages/views/OtpSetup.tsx           |  20 +-
+ server/src/services/accountProfile.ts         |  64 +++---
+ 40 files changed, 1457 insertions(+), 456 deletions(-)
+ create mode 100644 server/src/configs/policy.ts
+ create mode 100644 server/src/pages/account/AccountLoading.test.tsx
+ create mode 100644 server/src/pages/account/ConfirmRemoval.tsx
+ create mode 100644 server/src/pages/account/DirectoryList.test.tsx
+ create mode 100644 server/src/pages/account/DirectoryList.tsx
+ create mode 100644 server/src/pages/account/request.ts
+ create mode 100644 server/src/pages/tools/passwordPolicy.ts
+ create mode 100644 server/src/pages/views/OtpSetup.test.tsx
+
+diff --git a/server/src/__tests__/normal/account-latency.test.ts b/server/src/__tests__/normal/account-latency.test.ts
+index 4edcc14c2eefb12122724f163dc5cc25092c1fd8..208efc377487dbf4887ba8f6378e99dec8cefb09 100644
+--- a/server/src/__tests__/normal/account-latency.test.ts
++++ b/server/src/__tests__/normal/account-latency.test.ts
+@@ -2,8 +2,9 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
+ import { Context } from 'hono'
+ import { ClientType } from '@melody-auth/shared'
+ import { Database } from 'better-sqlite3'
+-import { migrate, mock } from 'tests/mock'
+-import { jwtService } from 'services'
++import { migrate, mock, mockedKV } from 'tests/mock'
++import { jwtService, kvService } from 'services'
++import { grantsFor } from 'services/apiKeyPolicy'
+ import { userModel } from 'models'
+ import { typeConfig } from 'configs'
+ import { timeUtil } from 'utils'
+@@ -12,18 +13,27 @@ import account from 'routes/account'
+ let db: Database
+ let env: typeConfig.Bindings
+ let token: string
++let userId: number
++const portal = 'naccount-user-portal'
++const sessionsPath = '/account/api/sessions'
+ beforeEach(async () => {
+   db = await migrate()
+-  db.prepare("INSERT INTO user(authId,email,otpSecret) VALUES('budget-user','budget@example.test','')").run()
+-  db.prepare('UPDATE app SET redirectUris=? WHERE clientId=?').run('https://auth.example.test/account', 'naccount-user-portal')
++  const inserted = db.prepare("INSERT INTO user(authId,email,otpSecret) VALUES('budget-user','budget@example.test','')").run()
++  userId = Number(inserted.lastInsertRowid)
++  db.prepare('UPDATE app SET redirectUris=?, name=? WHERE clientId=?').run('https://auth.example.test/account', 'Budget Portal', portal)
+   env = { ...process.env, ...mock(db), AUTH_SERVER_URL: 'https://auth.example.test',
+-    NACCOUNT_PORTAL_CLIENT_ID: 'naccount-user-portal', PG_CONNECTION_STRING: '' } as unknown as typeConfig.Bindings
++    NACCOUNT_PORTAL_CLIENT_ID: portal, PG_CONNECTION_STRING: '', SPA_REFRESH_TOKEN_EXPIRES_IN: 3600 } as unknown as typeConfig.Bindings
+   const context = new Context(new Request('https://auth.example.test'), { env })
+   token = (await jwtService.genAccessToken(context, ClientType.SPA, timeUtil.getCurrentTimestamp(),
+-    'budget-user', 'naccount-user-portal', 'openid profile')).accessToken
++    'budget-user', portal, 'openid profile')).accessToken
+ })
+-afterEach(() => { db.close(); vi.restoreAllMocks() })
++afterEach(() => { db.close(); vi.restoreAllMocks(); vi.unstubAllEnvs(); mockedKV.empty() })
+ const get = (path = '/account/api/profile') => account.request(path, { headers: { Authorization: 'Bearer ' + token } }, env)
++const renewal = (key: string, clientId: string, expiredAt: number,
++  options: Pick<typeConfig.RefreshTokenBody, 'securityVersion' | 'browserSessionId'> = {}) =>
++  kvService.storeRefreshToken(env.KV, `${userId}.${key}`, {
++    authId: 'budget-user', clientId, scope: 'openid profile', roles: [], expiredAt, ...options,
++  }, 3600)
+ 
+ describe('authenticated portal round-trip budget', () => {
+   it('checks the current user exactly once per profile request, not twice', async () => {
+@@ -34,21 +44,21 @@ describe('authenticated portal round-trip budget', () => {
+     expect(reads).toHaveBeenCalledTimes(2)
+   })
+ 
+-  it('combines first-render profile and social data in four D1 statements with one current-user check', async () => {
++  it.each(['social', 'apps'])('combines first-render profile and %s in four D1 statements with one current-user check', async (include) => {
+     const reads = vi.spyOn(env.DB, 'prepare')
+     const keys = vi.spyOn(env.KV, 'get')
+     const separateProfile = await (await get()).json() as Record<string, unknown>
+-    const separateSocial = await (await get('/account/api/social')).json()
++    const separate = await (await get(`/account/api/${include}`)).json() as Record<string, unknown>
+     expect(reads).toHaveBeenCalledTimes(6)
+     expect(keys).toHaveBeenCalledTimes(2)
+     reads.mockClear(); keys.mockClear()
+     const users = vi.spyOn(userModel, 'getByAuthId')
+-    const response = await get('/account/api/profile?include=social')
++    const response = await get(`/account/api/profile?include=${include}`)
+     expect(response.status).toBe(200)
+-    expect(await response.json()).toEqual({ ...separateProfile, social: separateSocial })
++    expect(await response.json()).toEqual({ ...separateProfile, [include]: include === 'apps' ? separate.apps : separate })
+     expect(response.headers.get('Cache-Control')).toBe('no-store')
+     expect(users).toHaveBeenCalledTimes(1)
+-    // Current user, portal client, profile card, linked identities. No second bearer lookup.
++    // Current user, portal client, profile card, requested section. No second bearer lookup.
+     expect(reads).toHaveBeenCalledTimes(4)
+     expect(keys).toHaveBeenCalledTimes(1)
+   })
+@@ -60,6 +70,7 @@ describe('authenticated portal round-trip budget', () => {
+     if (kind === 'deleted') db.prepare('UPDATE user SET deletedAt=CURRENT_TIMESTAMP').run()
+     expect((await get()).status).toBe(401)
+     expect((await get('/account/api/profile?include=social')).status).toBe(401)
++    expect((await get('/account/api/profile?include=apps')).status).toBe(401)
+   })
+ 
+   it('loads 100 public apps in one catalogue statement and preserves explicit catalogue order', async () => {
+@@ -75,4 +86,106 @@ describe('authenticated portal round-trip budget', () => {
+     // Current user, portal client, catalogue. No per-app remote round trips.
+     expect(reads).toHaveBeenCalledTimes(3)
+   })
++
++  it.each(['social', 'apps'])('reads only the two public card fields for a verified portal key, even with %s requested', async (include) => {
++    vi.stubEnv('AUTH_SERVER_URL', env.AUTH_SERVER_URL)
++    env.ENFORCE_ONE_MFA_ENROLLMENT = []
++    db.prepare('UPDATE app SET useSystemMfaConfig=0 WHERE clientId=?').run(portal)
++    const context = new Context<typeConfig.Context>(new Request(env.AUTH_SERVER_URL), { env })
++    const grants = await grantsFor(context, { id: userId, securityVersion: 0 }, 'login', [{ clientId: portal }])
++    db.prepare(`INSERT INTO naccount_api_key(id,userId,securityVersion,name,kind,grants,suffix,createdAt)
++      VALUES('card-key',?,0,'Fixture','login',?,'abcd',?)`).run(userId, JSON.stringify(grants), Date.now())
++    const iat = timeUtil.getCurrentTimestamp()
++    token = await jwtService.signWithKid(context, {
++      iss: env.AUTH_SERVER_URL, sub: 'budget-user', azp: portal, aud: portal, scope: 'openid profile',
++      tokenType: 'api_key', keyId: 'card-key', generation: 1, securityVersion: 0, iat, exp: iat + 300,
++    })
++    db.prepare(`INSERT INTO naccount_profile(userId,nickname,signature,phone,avatar)
++      VALUES(?,'Budget','Public signature','private-phone',?)`).run(userId, 'x'.repeat(60000))
++    const reads = vi.spyOn(env.DB, 'prepare')
++    const response = await get(`/account/api/profile?include=${include}`)
++    expect(response.status).toBe(200)
++    expect(await response.json()).toEqual({
++      authId: 'budget-user', nickname: 'Budget', signature: 'Public signature', email: null,
++      emailVerified: false, canEdit: false, canUsePolicies: false, keyExpiresAt: (iat + 300) * 1000,
++    })
++    // Active key, live grant, current user, projected profile. No section or full-card read.
++    expect(reads).toHaveBeenCalledTimes(4)
++    expect(reads).toHaveBeenCalledWith(expect.stringMatching(/SELECT\s+nickname,\s*signature\s+FROM naccount_profile/i))
++    expect((await get(sessionsPath)).status).toBe(401)
++  })
++
++  it('denies non-D1 sessions before enumerating any grants', async () => {
++    env.PG_CONNECTION_STRING = 'unsupported'
++    const list = vi.spyOn(env.KV, 'list')
++    expect((await get(sessionsPath)).status).toBe(403)
++    expect(list).not.toHaveBeenCalled()
++  })
++
++  it('reuses the validated portal name without extra D1 reads for empty or portal-only sessions', async () => {
++    const reads = vi.spyOn(env.DB, 'prepare')
++    expect(await (await get(sessionsPath)).json()).toEqual({ sessions: [] })
++    expect(reads).toHaveBeenCalledTimes(2)
++    reads.mockClear()
++    const now = timeUtil.getCurrentTimestamp()
++    await renewal('portal', portal, now + 1800)
++    await renewal('expired', 'expired-app', now - 1)
++    await renewal('stale', 'stale-app', now + 900, { securityVersion: 1 })
++    expect(await (await get(sessionsPath)).json()).toEqual({ sessions: [{
++      sessionId: expect.stringMatching(/^[0-9a-f]{64}$/), clientId: portal, appName: 'Budget Portal',
++      createdAt: now - 1800, expiresAt: now + 1800,
++    }] })
++    expect(reads).toHaveBeenCalledTimes(2)
++    db.prepare('UPDATE app SET isActive=0 WHERE clientId=?').run(portal)
++    expect((await get(sessionsPath)).status).toBe(403)
++  })
++
++  it('batches distinct non-portal names after browser filtering without dropping or reordering grants', async () => {
++    const now = timeUtil.getCurrentTimestamp()
++    const ids = Array.from({ length: 101 }, (_, i) => `session-app-${i}`)
++    const insert = db.prepare('INSERT INTO app(name,type,clientId) VALUES(?,?,?)')
++    for (const [i, id] of ids.entries()) {
++      insert.run(`App ${i}`, 'spa', id)
++      await renewal(`grant-${i}`, id, now + 600 + i)
++    }
++    db.prepare('UPDATE app SET isActive=0 WHERE clientId=?').run(ids[0])
++    db.prepare('UPDATE app SET deletedAt=CURRENT_TIMESTAMP WHERE clientId=?').run(ids[1])
++    await renewal('unknown', 'unknown', now + 800)
++    await renewal('second', ids[0], now + 900)
++    await renewal('portal', portal, now + 1000)
++    await renewal('orphan', 'no-browser', now + 1200, { browserSessionId: crypto.randomUUID() })
++    const prepare = env.DB.prepare.bind(env.DB)
++    const batches: D1PreparedStatement[] = []
++    const reads = vi.spyOn(env.DB, 'prepare').mockImplementation((sql) => {
++      const statement = prepare(sql)
++      if (/SELECT\s+clientId,\s*name\s+FROM app/i.test(sql)) {
++        vi.spyOn(statement, 'bind')
++        batches.push(statement)
++      }
++      return statement
++    })
++    const response = await get(sessionsPath)
++    expect(response.status).toBe(200)
++    const { sessions } = await response.json() as { sessions: { clientId: string; appName: string }[] }
++    expect(sessions.map(({ clientId, appName }) => [clientId, appName])).toEqual([
++      [portal, 'Budget Portal'], [ids[0], 'App 0'], ['unknown', 'unknown'],
++      ...ids.map((id, i) => [id, i === 1 ? id : `App ${i}`]).reverse(),
++    ])
++    // User, portal, tracked browsers, names. One bound list for the entire batch.
++    expect(reads).toHaveBeenCalledTimes(4)
++    expect(batches).toHaveLength(1)
++    expect(batches[0].bind).toHaveBeenCalledWith(JSON.stringify([...ids, 'unknown']))
++  })
++
++  it('does not treat a failed names query as missing apps or leak database details', async () => {
++    await renewal('grant', 'linked', timeUtil.getCurrentTimestamp() + 600)
++    const prepare = env.DB.prepare.bind(env.DB)
++    vi.spyOn(env.DB, 'prepare').mockImplementation((sql) => {
++      if (sql.includes('json_each')) throw new Error('private query failure')
++      return prepare(sql)
++    })
++    const response = await get(sessionsPath)
++    expect(response.status).toBe(500)
++    expect(await response.json()).toEqual({ error: 'NACCOUNT_REQUEST_FAILED' })
++  })
+ })
+diff --git a/server/src/__tests__/normal/account-profile.test.ts b/server/src/__tests__/normal/account-profile.test.ts
+index 2c7ad254f2d764f4f415f696ccbeb6f0471300bc..3ddadd4b041434b8cd7c93922a1ab26ce32ee9b4 100644
+--- a/server/src/__tests__/normal/account-profile.test.ts
++++ b/server/src/__tests__/normal/account-profile.test.ts
+@@ -92,6 +92,19 @@ describe('portal profile and catalogue (D1)', () => {
+     expect(body.social).toBeUndefined()
+     expect(JSON.stringify(body)).not.toContain('private')
+   })
++  it('distinguishes a failed optional catalogue from no consents without failing login or exposing SQL details', async () => {
++    const prepare = env.DB.prepare.bind(env.DB)
++    vi.spyOn(env.DB, 'prepare').mockImplementation((sql) => {
++      if (sql.includes('LEFT JOIN user_app_consent')) throw new Error('private catalogue details')
++      return prepare(sql)
++    })
++    const response = await get('/account/api/profile?include=apps')
++    expect(response.status).toBe(200)
++    const body = await response.json()
++    expect(body).toMatchObject({ authId: 'owner', apps: null })
++    expect(JSON.stringify(body)).not.toContain('private')
++    expect((await get('/account/api/apps')).status).toBe(500)
++  })
+   it.each([{nickname:''},{nickname:'x'.repeat(41)},{signature:'x'.repeat(121)},{nickname:' x'}, {signature:'line\nbreak'}, {authId:'other'}, {nickname:'x',authId:'other'}, null, [], {signature:42}])('rejects invalid or identity-controlling input %j', async (body) => {
+     expect((await patch(body)).status).not.toBe(200)
+     expect(db.prepare('SELECT COUNT(*) AS count FROM naccount_profile').get()).toEqual({count:0})
+@@ -99,6 +112,7 @@ describe('portal profile and catalogue (D1)', () => {
+   it.each(['wrong-client','no-profile','invalid'])('rejects inappropriate token %s on all surfaces', async (token) => {
+     expect((await get('/account/api/profile',token)).status).not.toBe(200)
+     expect((await get('/account/api/profile?include=social',token)).status).not.toBe(200)
++    expect((await get('/account/api/profile?include=apps',token)).status).not.toBe(200)
+     expect((await get('/account/api/apps',token)).status).not.toBe(200)
+     expect((await patch({nickname:'x'},token)).status).not.toBe(200)
+   })
+@@ -119,9 +133,16 @@ describe('portal profile and catalogue (D1)', () => {
+     db.prepare('INSERT INTO user_app_consent(userId,appId,scopes) SELECT user.id, app.id, ? FROM user,app WHERE user.authId=? AND app.clientId=?').run('[]','owner','owned')
+     env.NACCOUNT_PUBLIC_APP_IDS=['public','service','naccount-user-portal','public']
+     const response=await get('/account/api/apps')
+-    expect(await response.json()).toEqual({apps:[{clientId:'owned',name:'Owned',authorized:true},{clientId:'public',name:'Public',authorized:false}]})
++    const catalogue = {apps:[{clientId:'owned',name:'Owned',authorized:true},{clientId:'public',name:'Public',authorized:false}]}
++    expect(await response.json()).toEqual(catalogue)
++    const combined = await (await get('/account/api/profile?include=apps')).json()
++    expect(combined).toMatchObject(catalogue)
++    expect(combined).not.toHaveProperty('social')
++    expect(JSON.stringify(combined)).not.toContain('private')
++    expect(await (await get('/account/api/profile?include=apps','other')).json()).toMatchObject({apps:[catalogue.apps[1]]})
+     expect(await (await get('/account/api/apps','other')).json()).toEqual({apps:[{clientId:'public',name:'Public',authorized:false}]})
+     db.prepare('UPDATE app SET isActive=0 WHERE clientId=?').run('owned')
+     expect(JSON.stringify(await (await get('/account/api/apps')).json())).not.toContain('Owned')
++    expect(JSON.stringify(await (await get('/account/api/profile?include=apps')).json())).not.toContain('Owned')
+   })
+ })
+diff --git a/server/src/configs/policy.ts b/server/src/configs/policy.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce1e8961894db9bf7f593fed5febb1e696bd8cf1
+--- /dev/null
++++ b/server/src/configs/policy.ts
+@@ -0,0 +1,13 @@
++// Shared protocol values only. Browser views must not load the server's decorated DTO classes.
++export enum Policy {
++  SignInOrSignUp = 'sign_in_or_sign_up',
++  ChangePassword = 'change_password',
++  ChangeEmail = 'change_email',
++  ResetMfa = 'reset_mfa',
++  ManagePasskey = 'manage_passkey',
++  UpdateInfo = 'update_info',
++  ChangeOrg = 'change_org',
++  ManageRecoveryCode = 'manage_recovery_code',
++  SamSso = 'saml_sso_',
++  Oidc = 'oidc_sso_',
++}
+diff --git a/server/src/dtos/oauth.ts b/server/src/dtos/oauth.ts
+index e82d7549932d9c617731310dfe9f5537086abba7..2621c9199f043eabedd4a92f13b54e2510194c38 100644
+--- a/server/src/dtos/oauth.ts
++++ b/server/src/dtos/oauth.ts
+@@ -22,18 +22,7 @@ export enum TokenGrantType {
+   ClientCredentials = 'client_credentials',
+ }
+ 
+-export enum Policy {
+-  SignInOrSignUp = 'sign_in_or_sign_up',
+-  ChangePassword = 'change_password',
+-  ChangeEmail = 'change_email',
+-  ResetMfa = 'reset_mfa',
+-  ManagePasskey = 'manage_passkey',
+-  UpdateInfo = 'update_info',
+-  ChangeOrg = 'change_org',
+-  ManageRecoveryCode = 'manage_recovery_code',
+-  SamSso = 'saml_sso_',
+-  Oidc = 'oidc_sso_',
+-}
++export { Policy } from 'configs/policy'
+ 
+ const parseScopes = (scopes: string[]) => scopes.map((s) => s.trim().toLowerCase())
+ 
+diff --git a/server/src/pages/Main.tsx b/server/src/pages/Main.tsx
+index bbdb2d9fe94fd1b9934adefed7bf342b9466eb08..e171c81bdd86a296a1b0e8e5acaee4e245973bf2 100644
+--- a/server/src/pages/Main.tsx
++++ b/server/src/pages/Main.tsx
+@@ -33,7 +33,7 @@ import {
+ import { Layout } from 'pages/blocks'
+ import { getLocaleFromParams } from 'pages/tools/param'
+ import './client.css'
+-import { clearActiveAuthRuntime, setActiveAuthRuntime, useAuthRuntime } from './tools/authRuntime'
++import { type AuthRuntime, AuthRuntimeContext, clearActiveAuthRuntime, setActiveAuthRuntime, useAuthRuntime } from './tools/authRuntime'
+ import { LocaleSelector } from 'pages/components'
+ 
+ const Main = () => {
+@@ -134,4 +134,8 @@ const Main = () => {
+   )
+ }
+ 
++export const EmbeddedMain = ({ runtime }: { runtime: AuthRuntime }) => (
++  <AuthRuntimeContext.Provider value={runtime}><Main /></AuthRuntimeContext.Provider>
++)
++
+ export default Main
+diff --git a/server/src/pages/account/Account.test.tsx b/server/src/pages/account/Account.test.tsx
+index 02ba68efec661b339eedf20ffe28a7b4ca507a4b..7f03923b1e13853f598a875d9ae91115ff6072c0 100644
+--- a/server/src/pages/account/Account.test.tsx
++++ b/server/src/pages/account/Account.test.tsx
+@@ -1,11 +1,10 @@
+ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
+-import { render } from 'hono/jsx/dom'
++import { createRoot, type Root } from 'hono/jsx/dom/client'
+ import { fireEvent, getByRole, queryByRole, waitFor } from '@testing-library/dom'
+ import Account from './Account'
+ import * as auth from './auth'
+ import SocialAccounts from './SocialAccounts'
+ vi.mock('./SocialAccounts', () => ({ default: vi.fn(() => <section>Social accounts fixture</section>) }))
+-vi.mock('./Applications', () => ({ default: () => <section aria-label='应用管理'>Applications fixture</section> }))
+ 
+ vi.mock('./auth', async (original) => ({
+   ...await original<typeof import('./auth')>(),
+@@ -16,6 +15,7 @@ const config: auth.PortalConfig = {
+   signup: true, policies: ['update_info', 'change_password'],
+ }
+ let container: HTMLDivElement
++let root: Root
+ 
+ beforeEach(() => {
+   vi.resetAllMocks()
+@@ -23,25 +23,57 @@ beforeEach(() => {
+   HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', '') }
+   container = document.createElement('div')
+   document.body.appendChild(container)
++  root = createRoot(container)
+   vi.mocked(auth.request).mockResolvedValue(config)
+   vi.mocked(auth.restore).mockResolvedValue(null)
+ })
+-afterEach(() => { render(null, container); container.remove() })
++afterEach(async () => {
++  // A new render(null, container) would replace the DOM without removing window listeners.
++  root.unmount()
++  await waitFor(() => expect(container.childElementCount).toBe(0))
++  container.remove()
++})
+ 
+ describe('ordinary-user account center', () => {
++  it('consumes the parallel config read once and retries a failed read on demand', async () => {
++    root.render(<Account initialConfig={Promise.resolve(new auth.PortalError('NETWORK_ERROR'))} />)
++    await waitFor(() => expect(getByRole(container, 'alert').textContent).toContain('网络请求'))
++    expect(auth.request).not.toHaveBeenCalled()
++    expect(auth.restore).not.toHaveBeenCalled()
++    fireEvent.click(getByRole(container, 'button', { name: '重试' }))
++    await waitFor(() => expect(getByRole(container, 'button', { name: '登录' })).toBeTruthy())
++    expect(auth.request).toHaveBeenCalledTimes(1)
++    expect(auth.restore).toHaveBeenCalledTimes(1)
++  })
++  it('does not refetch a successful config or invalidate social data on a same-section hash change', async () => {
++    const social = { canManage: true, providers: [] }
++    vi.mocked(auth.restore).mockResolvedValue('access')
++    vi.mocked(auth.profile).mockResolvedValue({ authId: 'owner', email: null, emailVerified: false, social })
++    root.render(<Account initialConfig={Promise.resolve(config)} />)
++    await waitFor(() => expect(container.textContent).toContain('Social accounts fixture'))
++    window.location.hash = '#profile'
++    window.dispatchEvent(new HashChangeEvent('hashchange'))
++    fireEvent.click(getByRole(container, 'button', { name: '用户菜单' }))
++    await waitFor(() => expect(getByRole(container, 'button', { name: '退出登录' })).toBeTruthy())
++    expect(vi.mocked(SocialAccounts).mock.calls.at(-1)?.[0].initialStatus).toEqual(social)
++    expect(auth.request).not.toHaveBeenCalled()
++  })
+   it('hides all account controls and vault deep links after key login', async () => {
+     window.history.replaceState(null, '', '/account#vault')
+     vi.mocked(auth.restore).mockResolvedValue('restricted')
+     vi.mocked(auth.profile).mockResolvedValue({ authId: 'owner', email: null, emailVerified: false, keyExpiresAt: Date.now() + 60000 })
+-    render(<Account />, container)
++    root.render(<Account />)
+     await waitFor(() => expect(container.textContent).toContain('密钥登录'))
+     expect(container.querySelector('nav')).toBeNull()
+     expect(container.textContent).not.toContain('管理 API 密钥')
+     expect(container.textContent).not.toContain('修改密码')
+     expect(container.textContent).not.toContain('托管账户')
++    fireEvent.click(getByRole(container, 'button', { name: '退出登录' }))
++    await waitFor(() => expect(getByRole(container, 'button', { name: '登录' })).toBeTruthy())
++    expect(queryByRole(container, 'status')).toBeNull()
+   })
+   it('offers separate login and registration without an admin role', async () => {
+-    render(<Account />, container)
++    root.render(<Account />)
+     await waitFor(() => expect(getByRole(container, 'button', { name: '注册账号' })).toBeTruthy())
+     fireEvent.click(getByRole(container, 'button', { name: '注册账号' }))
+     await waitFor(() => expect(getByRole(container, 'dialog', { name: '账号验证' })).toBeTruthy())
+@@ -50,14 +82,14 @@ describe('ordinary-user account center', () => {
+   })
+   it('does not offer disabled registration', async () => {
+     vi.mocked(auth.request).mockResolvedValue({ ...config, signup: false })
+-    render(<Account />, container)
++    root.render(<Account />)
+     await waitFor(() => expect(getByRole(container, 'button', { name: '登录' })).toBeTruthy())
+     expect(queryByRole(container, 'button', { name: '注册账号' })).toBeNull()
+   })
+   it('shows current-user data and opens the real security flow without a policy redirect', async () => {
+     vi.mocked(auth.restore).mockResolvedValue('access')
+     vi.mocked(auth.profile).mockResolvedValue({ authId: 'ordinary-user', email: 'user@example.test', emailVerified: true, canUsePolicies: true })
+-    render(<Account />, container)
++    root.render(<Account />)
+     await waitFor(() => expect(container.textContent).toContain('user@example.test'))
+     expect(container.textContent).not.toContain('未验证')
+     expect(queryByRole(container, 'button', { name: '管理 Passkey' })).toBeNull()
+@@ -72,7 +104,7 @@ describe('ordinary-user account center', () => {
+     vi.mocked(auth.request).mockResolvedValue({ ...config, policies: ['manage_recovery_code'] })
+     vi.mocked(auth.restore).mockResolvedValue('access')
+     vi.mocked(auth.profile).mockResolvedValue({ authId: 'user', email: 'user@example.test', emailVerified: true, canUsePolicies })
+-    render(<Account />, container)
++    root.render(<Account />)
+     await waitFor(() => expect(container.textContent).toContain('user@example.test'))
+     const entry = queryByRole(container, 'button', { name: '管理恢复码' })
+     if (!canUsePolicies) {
+@@ -86,15 +118,16 @@ describe('ordinary-user account center', () => {
+   it('escapes account text instead of rendering HTML', async () => {
+     vi.mocked(auth.restore).mockResolvedValue('access')
+     vi.mocked(auth.profile).mockResolvedValue({ authId: 'user', email: '<img src=x onerror=alert(1)>', emailVerified: false })
+-    render(<Account />, container)
++    root.render(<Account />)
+     await waitFor(() => expect(container.textContent).toContain('<img src=x'))
+     expect(container.querySelector('img[src=x]')).toBeNull()
+   })
+   it('discards the first-render social seed on navigation, so returning to profile requires fresh status', async () => {
++    vi.mocked(auth.request).mockResolvedValueOnce(config).mockResolvedValue({ apps: [] })
+     const social: auth.SocialStatus = {canManage:false,providers:[]}
+     vi.mocked(auth.restore).mockResolvedValue('access')
+     vi.mocked(auth.profile).mockResolvedValue({authId:'user',email:'user@example.test',emailVerified:true,social})
+-    render(<Account />,container)
++    root.render(<Account />)
+     await waitFor(() => expect(vi.mocked(SocialAccounts).mock.calls.at(-1)?.[0].initialStatus).toEqual(social))
+     window.location.hash='#apps'; window.dispatchEvent(new HashChangeEvent('hashchange'))
+     await waitFor(() => expect(getByRole(container,'region',{name:'应用管理'})).toBeTruthy())
+@@ -102,35 +135,54 @@ describe('ordinary-user account center', () => {
+     await waitFor(() => expect(vi.mocked(SocialAccounts).mock.calls.at(-1)?.[0].initialStatus).toBeUndefined())
+     expect(vi.mocked(SocialAccounts).mock.calls.at(-1)?.[0].accessToken).toBe('access')
+   })
++  it('uses the deep-link catalogue immediately but reads current consent after leaving and returning', async () => {
++    window.history.replaceState(null, '', '/account#apps')
++    vi.mocked(auth.restore).mockResolvedValue('access')
++    vi.mocked(auth.profile).mockResolvedValue({ authId: 'owner', email: null, emailVerified: true,
++      apps: [{ name: 'Initially authorized', clientId: 'one', authorized: true }] })
++    root.render(<Account initialConfig={Promise.resolve(config)} />)
++    await waitFor(() => expect(container.textContent).toContain('Initially authorized'))
++    fireEvent.click(getByRole(container, 'button', { name: '用户菜单' }))
++    await waitFor(() => expect(getByRole(container, 'button', { name: '退出登录' })).toBeTruthy())
++    expect(auth.request).not.toHaveBeenCalled()
++    window.location.hash = '#profile'; window.dispatchEvent(new HashChangeEvent('hashchange'))
++    await waitFor(() => expect(container.textContent).toContain('Social accounts fixture'))
++    vi.mocked(auth.request).mockResolvedValue({ apps: [] })
++    window.location.hash = '#apps'; window.dispatchEvent(new HashChangeEvent('hashchange'))
++    await waitFor(() => expect(container.textContent).toContain('暂无授权应用'))
++    expect(container.textContent).not.toContain('Initially authorized')
++    expect(auth.request).toHaveBeenCalledExactlyOnceWith('/account/api/apps', expect.objectContaining({ headers: { Authorization: 'Bearer access' } }))
++  })
+   it('ends loading and allows recovery after failed userinfo', async () => {
+     vi.mocked(auth.restore).mockResolvedValue('access')
+     vi.mocked(auth.profile).mockRejectedValue(new auth.PortalError('SESSION_EXPIRED'))
+-    render(<Account />, container)
++    root.render(<Account />)
+     await waitFor(() => expect(getByRole(container, 'alert').textContent).toContain('登录已过期'))
+     expect(queryByRole(container, 'status')).toBeNull()
+     expect((getByRole(container, 'button', { name: '登录' }) as HTMLButtonElement).disabled).toBe(false)
+   })
+   it('displays unavailable configuration without a false usable entry', async () => {
+     vi.mocked(auth.request).mockRejectedValue(new auth.PortalError('NOT_CONFIGURED'))
+-    render(<Account />, container)
++    root.render(<Account />)
+     await waitFor(() => expect(getByRole(container, 'alert').textContent).toContain('尚未配置'))
+     expect(queryByRole(container, 'status')).toBeNull()
+     expect(queryByRole(container, 'button', { name: '注册账号' })).toBeNull()
+   })
+   it('does not expose social management to a logged-out visitor', async () => {
+-    render(<Account />, container)
++    root.render(<Account />)
+     await waitFor(() => expect(getByRole(container, 'button', { name: '登录' })).toBeTruthy())
+     expect(queryByRole(container, 'button', { name: /绑定/ })).toBeNull()
+     expect(queryByRole(container, 'navigation')).toBeNull()
+     expect(getByRole(container, 'heading', { level: 1 }).textContent).toBe('用户中心')
+   })
+   it('groups profile actions and preserves the English navigation and edit controls', async () => {
++    vi.mocked(auth.request).mockResolvedValueOnce(config).mockResolvedValue({ apps: [] })
+     window.history.replaceState(null, '', '/account?locale=en')
+     vi.mocked(auth.restore).mockResolvedValue('access')
+     vi.mocked(auth.profile).mockResolvedValue({
+       authId: 'user', email: 'alex@example.test', emailVerified: true, nickname: 'Alex', canEdit: true, otpEnabled: true,
+     })
+-    render(<Account />, container)
++    root.render(<Account />)
+     await waitFor(() => expect(getByRole(container, 'region', { name: 'Linked accounts' }).textContent).toContain('Verified'))
+     expect(getByRole(container, 'link', { name: 'Account' }).getAttribute('aria-current')).toBe('page')
+     const protection = getByRole(container, 'region', { name: 'Account security' })
+@@ -147,7 +199,7 @@ describe('ordinary-user account center', () => {
+     expect(getByRole(container, 'heading', { level: 1 }).textContent).toBe('Applications')
+   })
+   it('keeps repeated support notices dismissible without stacking duplicates', async () => {
+-    render(<Account />, container)
++    root.render(<Account />)
+     await waitFor(() => expect(getByRole(container, 'button', { name: '登录' })).toBeTruthy())
+     const support = getByRole(container, 'button', { name: '联系客服' })
+     fireEvent.click(support)
+diff --git a/server/src/pages/account/Account.tsx b/server/src/pages/account/Account.tsx
+index 4f7991977ffa1eb98329f04bc5e9599d38c8beb7..d10b493bdadc2e90531abc67dd206adce176ae7b 100644
+--- a/server/src/pages/account/Account.tsx
++++ b/server/src/pages/account/Account.tsx
+@@ -19,20 +19,25 @@ import './workspace.css'
+ 
+ type AuthAction = 'login' | 'signup' | 'manage_passkey' | 'manage_recovery_code'
+ 
+-export default function Account() {
++// Drop first-render data when navigating away, including while the profile is in flight.
++function forSection(user: auth.Profile | null, section = auth.portalSection()): auth.Profile | null {
++  if (!user || (user.apps === undefined && !user.social)) return user
++  const { apps, social, ...card } = user
++  return section === 'apps' ? { ...card, apps } : section === 'profile' ? { ...card, social } : card
++}
++
++export default function Account({ initialConfig }: { initialConfig?: Promise<auth.PortalConfig | auth.PortalError> }) {
+   const [locale, setLocale] = useState<PortalLocale>(() => detectPortalLocale())
+   const t = portalText[locale]
+   const errors = t.errors as Record<string, string>
+   const [config, setConfig] = useState<auth.PortalConfig | null>(null)
+   const [user, setUser] = useState<auth.Profile | null>(null)
+   const [accessToken, setAccessToken] = useState<string | null>(null)
+-  const [initialSocial, setInitialSocial] = useState<auth.SocialStatus | undefined>()
+   const [busy, setBusy] = useState(true)
+   const [error, setError] = useState('')
+   const { notices, setNotice } = useNotices(t.dismiss)
+   const [attempt, setAttempt] = useState(0)
+-  const resolveSection = (): 'apps' | 'vault' | 'profile' => window.location.hash === '#apps' ? 'apps' : window.location.hash === '#vault' ? 'vault' : 'profile'
+-  const [section, setSection] = useState(resolveSection)
++  const [section, setSection] = useState(auth.portalSection)
+   const [menu, setMenu] = useState(false)
+   const [dialog, setDialog] = useState<SecurityAction | null>(null)
+   const [sessionsOpen, setSessionsOpen] = useState<'browser' | 'renewal' | 'activity' | 'keys' | null>(null)
+@@ -44,8 +49,9 @@ export default function Account() {
+ 
+   useEffect(() => {
+     const navigate = () => {
+-      setInitialSocial(undefined)
+-      setSection(resolveSection())
++      const next = auth.portalSection()
++      setUser((current) => forSection(current, next))
++      setSection(next)
+       setMenu(false)
+       if (workspace.current) workspace.current.scrollTop = 0
+     }
+@@ -59,11 +65,12 @@ export default function Account() {
+ 
+   useEffect(() => {
+     let cancelled = false
+-    setBusy(true); setError(''); setUser(null); setAccessToken(null); setInitialSocial(undefined); setConfig(null)
++    setBusy(true); setError(''); setUser(null); setAccessToken(null); setConfig(null)
+     const load = async () => {
+       try {
+-        const nextConfig = await auth.request<auth.PortalConfig>('/account/config')
++        const nextConfig = await (attempt === 0 && initialConfig ? initialConfig : auth.request<auth.PortalConfig>('/account/config'))
+         if (cancelled) return
++        if (nextConfig instanceof auth.PortalError) throw nextConfig
+         setConfig(nextConfig)
+         const result = new URLSearchParams(window.location.search).get('link_result')
+         if (result) {
+@@ -74,7 +81,7 @@ export default function Account() {
+         const token = restored ?? (typeof auth.restoreFromSso === 'function' ? await auth.restoreFromSso(nextConfig, () => !cancelled) : null)
+         if (cancelled) return
+         const nextUser = token ? await auth.profile(nextConfig, token) : null
+-        if (!cancelled) { setAccessToken(token); setUser(nextUser); setInitialSocial(nextUser?.social) }
++        if (!cancelled) { setAccessToken(token); setUser(forSection(nextUser)) }
+       } catch (cause) {
+         if (!cancelled) setError(errors[cause instanceof auth.PortalError ? cause.code : 'REQUEST_FAILED'])
+       } finally { if (!cancelled) setBusy(false) }
+@@ -114,17 +121,19 @@ export default function Account() {
+       return
+     }
+     try {
+-      const bitmap = await createImageBitmap(file)
+       const size = 128
+       const canvas = document.createElement('canvas')
+       canvas.width = size
+       canvas.height = size
+       const ctx = canvas.getContext('2d')
+       if (!ctx) throw new Error('canvas')
+-      const minSide = Math.min(bitmap.width, bitmap.height)
+-      const sx = Math.floor((bitmap.width - minSide) / 2)
+-      const sy = Math.floor((bitmap.height - minSide) / 2)
+-      ctx.drawImage(bitmap, sx, sy, minSide, minSide, 0, 0, size, size)
++      const bitmap = await createImageBitmap(file)
++      try {
++        const minSide = Math.min(bitmap.width, bitmap.height)
++        const sx = Math.floor((bitmap.width - minSide) / 2)
++        const sy = Math.floor((bitmap.height - minSide) / 2)
++        ctx.drawImage(bitmap, sx, sy, minSide, minSide, 0, 0, size, size)
++      } finally { bitmap.close() }
+       let dataUrl = canvas.toDataURL('image/webp', 0.85)
+       if (!dataUrl.startsWith('data:image/webp;base64,')) dataUrl = canvas.toDataURL('image/png')
+       await run(async () => {
+@@ -145,7 +154,8 @@ export default function Account() {
+   const canManagePasskey = Boolean(config?.policies.includes('manage_passkey') && user?.canUsePolicies)
+   const canManageRecoveryCode = Boolean(config?.policies.includes('manage_recovery_code') && user?.canUsePolicies)
+   const signedOut = (message: string) => {
+-    setSessionsOpen(null); setUser(null); setAccessToken(null); setInitialSocial(undefined); setNotice(message)
++    setSessionsOpen(null); setUser(null); setAccessToken(null)
++    if (message) setNotice(message)
+   }
+ 
+   const sections = { profile: t.navProfile, apps: t.navApps, vault: t.navVault }
+@@ -155,12 +165,13 @@ export default function Account() {
+     const timer = setTimeout(() => signedOut(errors.SESSION_EXPIRED), Math.max(0, expires - Date.now()))
+     return () => clearTimeout(timer)
+   }, [expires])
+-  if (user && expires) return <div class='naccount guest' lang={locale}>
++  if (user && expires) return <div class='naccount guest key-session' lang={locale}>
+     <main class='layout'><div class='page-content'><section class='entry-card'>
+-      <h1>{user.nickname || 'NAccount'}</h1>
+-      <p>ID: {user.authId}</p><p>{user.signature}</p>
+-      <p class='muted'>{locale === 'zh' ? '密钥登录 · 只读，有效至 ' : 'API key · Read only until '}{new Date(expires).toLocaleTimeString(locale)}</p>
+-      <button class='btn' onClick={() => { auth.clearSession(); signedOut('') }}>{t.logout}</button>
++      <div class='identity-strip'><h1>{user.nickname || 'NAccount'}</h1></div>
++      <p class='card-id'>ID: {user.authId}</p>
++      {user.signature && <p>{user.signature}</p>}
++      <p class='key-expiry'><Icon name='vault' />{locale === 'zh' ? '密钥登录 · 只读，有效至 ' : 'API key · Read only until '}{new Date(expires).toLocaleTimeString(locale)}</p>
++      <div class='entry-actions'><button class='btn' onClick={() => { auth.clearSession(); signedOut('') }}>{t.logout}</button></div>
+     </section></div></main>
+   </div>
+   return <div class={`naccount ${user ? 'workspace' : 'guest'}`} lang={locale}>
+@@ -175,7 +186,7 @@ export default function Account() {
+           {menu && <div class='user-dropdown' id='user-dropdown'>
+             <button disabled={busy} onClick={() => { menuButton.current?.focus(); setMenu(false); setSessionsOpen('browser') }}><Icon name='devices' />{t.sessionsMenu}</button>
+             <button disabled={busy} onClick={() => { setMenu(false); void run(async () => {
+-              setUser(null); setAccessToken(null); setInitialSocial(undefined); setDialog(null); setSessionsOpen(null)
++              setUser(null); setAccessToken(null); setDialog(null); setSessionsOpen(null)
+               await auth.logout(config!, accessToken)
+             }) }}><Icon name='exit' />{t.logout}</button>
+           </div>}
+@@ -190,7 +201,7 @@ export default function Account() {
+     </nav>}
+     <main class='layout' ref={workspace}><div class='page-content'>
+       {user && <h1>{sections[section]}</h1>}
+-      {busy && !user && <p class='load-status' role='status'>{t.processing}</p>}
++      {busy && !user && <p class='entry-status' role='status'><Icon name='shield' />{t.processing}</p>}
+       {error && <section class='error-banner' role='alert'><p>{error}</p><button class='btn' disabled={busy} onClick={() => setAttempt(attempt + 1)}>{t.retry}</button></section>}
+       {!user && config && !busy && <section class='entry-card' aria-label={t.entryAria}>
+         <div class='identity-strip'><h1>{t.navProfile}</h1></div>
+@@ -200,7 +211,7 @@ export default function Account() {
+           {config.signup && <button class='btn' onClick={() => setAuthDialog('signup')}>{t.signup}</button>}
+         </div>
+       </section>}
+-      {user && config && accessToken && section === 'apps' && <Applications accessToken={accessToken} locale={locale} onNotice={setNotice} />}
++      {user && config && accessToken && section === 'apps' && <Applications key={user.authId} accessToken={accessToken} initialApps={user.apps} locale={locale} onNotice={setNotice} />}
+       {user && config && accessToken && section === 'vault' && <HostedVault accessToken={accessToken} locale={locale} onNotice={setNotice} />}
+       {user && config && accessToken && section === 'profile' && <section class='identity-card' aria-label={t.identityCardAria}>
+         <div class='identity-strip'>
+@@ -222,7 +233,7 @@ export default function Account() {
+             }}><Icon name='copy' /></button></div>
+           </div>
+         </div>
+-        <ProfileActions user={user} accessToken={accessToken} locale={locale} busy={busy} initialSocial={initialSocial}
++        <ProfileActions user={user} accessToken={accessToken} locale={locale} busy={busy} initialSocial={user.social}
+           openSecurity={setDialog} openSessions={() => setSessionsOpen('browser')} openActivity={() => setSessionsOpen('activity')} openKeys={() => setSessionsOpen('keys')}
+           openPasskey={canManagePasskey ? () => setAuthDialog('manage_passkey') : undefined}
+           openRecovery={canManageRecoveryCode ? () => setAuthDialog('manage_recovery_code') : undefined} />
+@@ -232,7 +243,7 @@ export default function Account() {
+     {authDialog && config && <AuthDialog config={config} signup={authDialog === 'signup'}
+       policy={authDialog === 'login' || authDialog === 'signup' ? undefined : authDialog} locale={locale}
+       onClose={() => setAuthDialog(null)}
+-      onAuthenticated={(token, nextUser) => { setAccessToken(token); setUser(nextUser); setInitialSocial(nextUser.social); setAuthDialog(null); setError('') }} />}
++      onAuthenticated={(token, nextUser) => { setAccessToken(token); setUser(forSection(nextUser)); setAuthDialog(null); setError('') }} />}
+     {sessionsOpen === 'keys' && accessToken && <ApiKeysDialog accessToken={accessToken} locale={locale} onClose={() => setSessionsOpen(null)} />}
+     {sessionsOpen === 'activity' && accessToken && <ActivityDialog accessToken={accessToken} locale={locale}
+       onClose={() => setSessionsOpen(null)} onSessions={() => setSessionsOpen('browser')} />}
+@@ -249,7 +260,7 @@ export default function Account() {
+           setNotice(t.phoneUpdatedNotice)
+           return
+         }
+-        setUser(null); setAccessToken(null); setInitialSocial(undefined)
++        setUser(null); setAccessToken(null)
+         setNotice(deleted ? t.accountDeletedNotice : t.reloginAfterChangeNotice)
+       }} />}
+   </div>
+diff --git a/server/src/pages/account/AccountLoading.test.tsx b/server/src/pages/account/AccountLoading.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..18e896f787c1fe5cdaabcf3fea61f6c318eeab3c
+--- /dev/null
++++ b/server/src/pages/account/AccountLoading.test.tsx
+@@ -0,0 +1,40 @@
++import { expect, it, vi } from 'vitest'
++import { render } from 'hono/jsx/dom'
++import { fireEvent, getByRole, waitFor } from '@testing-library/dom'
++import Account from './Account'
++import { request } from './auth'
++
++const load = vi.hoisted(() => vi.fn())
++vi.mock('../Main', async () => {
++  load()
++  throw new Error('private chunk failure')
++})
++vi.mock('./auth', async (original) => ({
++  ...await original<typeof import('./auth')>(),
++  request: vi.fn(), restore: async () => null,
++  beginAuthorization: async () => new URL('https://auth.example.test/authorize'),
++}))
++
++it('loads authentication code only on demand and presents a safe, closable error if it fails', async () => {
++  const container = document.createElement('div')
++  document.body.appendChild(container)
++  HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', '') }
++  HTMLDialogElement.prototype.close = function () { this.removeAttribute('open') }
++  vi.mocked(request).mockResolvedValueOnce({ clientId: 'test', policies: [], signup: true })
++    .mockImplementationOnce(() => new Promise(() => {}))
++  try {
++    render(<Account />, container)
++    const login = await waitFor(() => getByRole(container, 'button', { name: '登录' }))
++    expect(load).not.toHaveBeenCalled()
++    fireEvent.click(login)
++    await waitFor(() => expect(getByRole(container, 'alert').textContent).toContain('无法加载登录表单'))
++    expect(load).toHaveBeenCalledTimes(1)
++    expect(request).toHaveBeenCalledTimes(2)
++    expect(vi.mocked(request).mock.calls[1][1]?.signal?.aborted).toBe(true)
++    expect(container.textContent).not.toContain('private chunk failure')
++    fireEvent.click(getByRole(container, 'button', { name: '关闭弹窗' }))
++    await waitFor(() => expect(container.querySelector('dialog')).toBeNull())
++  } finally {
++    render(null, container); container.remove()
++  }
++})
+diff --git a/server/src/pages/account/ApiKeysDialog.test.tsx b/server/src/pages/account/ApiKeysDialog.test.tsx
+index 52de4e9eded20efc227e1f616260dfc43f8e2d09..040364bb3c1d597b13564fb24573039026d9ad9d 100644
+--- a/server/src/pages/account/ApiKeysDialog.test.tsx
++++ b/server/src/pages/account/ApiKeysDialog.test.tsx
+@@ -1,4 +1,5 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { useState } from 'hono/jsx'
+ import { render } from 'hono/jsx/dom'
+ import { fireEvent, getByLabelText, getByRole, waitFor } from '@testing-library/dom'
+ import ApiKeysDialog from './ApiKeysDialog'
+@@ -9,6 +10,8 @@ import { Policy } from 'dtos/oauth'
+ const fixture = 'nak_live_' + 'x'.repeat(43)
+ const directory = { apps: [{ clientId: 'mail', name: 'Mail', access: ['messages:read', 'messages:send'] }],
+   keys: [], events: [], canCreate: true, passwordRequired: true, otpRequired: false }
++const key = { id: 'local', name: 'Runner', suffix: '1234', kind: 'access', status: 'active', generation: 2,
++  grants: [{ clientId: 'mail', scopes: ['messages:read'] }], expiresAt: null, lastUsedAt: 1800000000000, lastClientId: 'mail' }
+ let root: HTMLDivElement
+ const button = (name: string) => getByRole(root, 'button', { name })
+ const field = (name: string) => getByLabelText(root, name) as HTMLInputElement
+@@ -16,9 +19,87 @@ beforeEach(() => {
+   root = document.createElement('div'); document.body.appendChild(root)
+   HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', '') }
+ })
+-afterEach(() => { render(null, root); root.remove(); vi.unstubAllGlobals() })
++afterEach(() => { render(null, root); root.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+ 
+ describe('API key dialogs', () => {
++  it('renders activity only while expanded and resolves names without reloading the directory', async () => {
++    const events = Array.from({ length: 30 }, (_, i) => ({ createdAt: key.lastUsedAt - i, action: 'access',
++      keyId: i ? key.id : 'deadbeef-removed', clientId: i ? 'mail' : 'retired-app' }))
++    const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ ...directory, keys: [key], events }))
++    const formats = vi.spyOn(Intl.DateTimeFormat.prototype as { readonly format: unknown }, 'format', 'get')
++    vi.stubGlobal('fetch', fetcher)
++    render(<ApiKeysDialog locale='en' accessToken='portal' onClose={() => {}} />, root)
++    await waitFor(() => expect(root.textContent).toContain('Mail · messages:read'))
++    const summary = root.querySelector('summary')!
++    expect(root.querySelector('details ol')).toBeNull()
++    expect(root.textContent).not.toContain('retired-app')
++    expect(formats).toHaveBeenCalledTimes(1) // Just the key's last use.
++    fireEvent.click(summary)
++    await waitFor(() => expect(root.querySelectorAll('details li')).toHaveLength(30))
++    const list = getByRole(root, 'list', { name: 'Recent activity' })
++    expect(list.textContent).toContain('Runner · API access only Mail')
++    expect(list.textContent).toContain('deadbeef · API access only retired-app')
++    expect(formats).toHaveBeenCalledTimes(31)
++    expect(new Set(formats.mock.contexts).size).toBe(1)
++    fireEvent.click(summary)
++    await waitFor(() => expect(root.querySelector('details ol')).toBeNull())
++    expect(formats).toHaveBeenCalledTimes(31)
++    expect(fetcher).toHaveBeenCalledTimes(1)
++  })
++  it('manually retries only directory reads, including after a successful change', async () => {
++    const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ error: 'private-error' }, { status: 503 }))
++      .mockResolvedValueOnce(Response.json({ ...directory, keys: [key] }))
++      .mockResolvedValueOnce(Response.json({ id: key.id }))
++      .mockRejectedValueOnce(new Error('private-error'))
++      .mockResolvedValueOnce(Response.json({ ...directory, keys: [{ ...key, status: 'disabled' }] }))
++    vi.stubGlobal('fetch', fetcher)
++    render(<ApiKeysDialog locale='en' accessToken='portal' onClose={() => {}} />, root)
++    await waitFor(() => expect(getByRole(root, 'alert').textContent).toContain('Could not load keys'))
++    expect(root.textContent).not.toContain('private-error')
++    expect(fetcher).toHaveBeenCalledTimes(1)
++    fireEvent.click(button('Retry'))
++    await waitFor(() => expect(button('Disable')).toBeTruthy())
++    expect(root.querySelector('[role=alert]')).toBeNull()
++    fireEvent.click(button('Disable'))
++    await waitFor(() => expect(button('Cancel')).toBeTruthy())
++    fireEvent.click(button('Disable'))
++    await waitFor(() => expect(button('Retry')).toBeTruthy())
++    expect(fetcher).toHaveBeenCalledTimes(4)
++    expect(JSON.parse(fetcher.mock.calls[2][1].body)).toEqual({ action: 'disable', id: key.id, generation: key.generation })
++    fireEvent.click(button('Retry'))
++    await waitFor(() => expect(button('Enable')).toBeTruthy())
++    expect(fetcher.mock.calls.map(([, options]) => options.method || 'GET')).toEqual(['GET', 'GET', 'POST', 'GET', 'GET'])
++  })
++  it('aborts abandoned reads and ignores late responses after switching accounts or closing', async () => {
++    let finishOld!: (response: Response) => void
++    let finishLast!: (response: Response) => void
++    const fetcher = vi.fn().mockReturnValueOnce(new Promise<Response>((resolve) => { finishOld = resolve }))
++      .mockResolvedValueOnce(Response.json({ ...directory, keys: [key] }))
++      .mockReturnValueOnce(new Promise<Response>((resolve) => { finishLast = resolve }))
++    vi.stubGlobal('fetch', fetcher)
++    function Host() {
++      const [token, setToken] = useState(1)
++      return <div><button onClick={() => setToken(token + 1)}>Switch account</button>
++        {!!token && <ApiKeysDialog locale='en' accessToken={'portal' + token} onClose={() => setToken(0)} />}</div>
++    }
++    render(<Host />, root)
++    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1))
++    fireEvent.click(button('Switch account'))
++    await waitFor(() => expect(root.textContent).toContain('Runner'))
++    expect(fetcher.mock.calls[0][1].signal.aborted).toBe(true)
++    finishOld(Response.json({ ...directory, keys: [{ ...key, name: 'Stale key' }] }))
++    await new Promise((done) => setTimeout(done, 0))
++    expect(root.textContent).toContain('Runner')
++    expect(root.textContent).not.toContain('Stale key')
++    fireEvent.click(button('Switch account'))
++    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3))
++    expect(root.textContent).not.toContain('Runner')
++    fireEvent.click(button('Close dialog'))
++    await waitFor(() => expect(fetcher.mock.calls[2][1].signal.aborted).toBe(true))
++    finishLast(Response.json({ ...directory, keys: [key] }))
++    await new Promise((done) => setTimeout(done, 0))
++    expect(root.querySelector('dialog')).toBeNull()
++  })
+   it('snapshots all login apps for 365 days and confirms by email without resending credentials', async () => {
+     const apps = ['NAccount', 'Loom Desktop', 'EasyEmail', 'Orchestrator Hub (SPA)'].map((name, i) => ({ name, clientId: 'app' + i, access: [] }))
+     const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ ...directory, apps }))
+@@ -51,7 +132,9 @@ describe('API key dialogs', () => {
+   })
+   it('submits only selected permissions and clears the one-time secret', async () => {
+     const fetcher = vi.fn().mockResolvedValueOnce(Response.json(directory))
+-      .mockResolvedValueOnce(Response.json({ apiKey: fixture, id: 'local' })).mockResolvedValueOnce(Response.json(directory))
++      .mockResolvedValueOnce(Response.json({ apiKey: fixture, id: 'local' }))
++      .mockResolvedValueOnce(Response.json({ ...directory, keys: [{ ...key, grants: null }] }))
++      .mockResolvedValueOnce(Response.json(directory))
+     vi.stubGlobal('fetch', fetcher)
+     render(<ApiKeysDialog locale='zh' accessToken='portal' onClose={() => {}} />, root)
+     await waitFor(() => fireEvent.click(button('创建密钥')))
+@@ -66,7 +149,12 @@ describe('API key dialogs', () => {
+     expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ action: 'create', name: 'runner', password: 'test',
+       kind: 'access', grants: [{ clientId: 'mail', scopes: ['messages:read'] }], expiresAt: null })
+     fireEvent.click(button('已保存'))
+-    await waitFor(() => expect(root.textContent).not.toContain(fixture))
++    await waitFor(() => expect(button('重试')).toBeTruthy())
++    expect(root.textContent).not.toContain(fixture)
++    fireEvent.click(button('重试'))
++    await waitFor(() => expect(button('创建密钥')).toBeTruthy())
++    expect(root.textContent).not.toContain(fixture)
++    expect(fetcher.mock.calls.filter(([, options]) => options.method === 'POST')).toHaveLength(1)
+   })
+   it('sends the secret in a POST only and passes just a code to the embedded callback', async () => {
+     const code = 'nakc_' + 'a'.repeat(43)
+diff --git a/server/src/pages/account/ApiKeysDialog.tsx b/server/src/pages/account/ApiKeysDialog.tsx
+index 0bd32c719abae3121141f9a52f3b5427c66f6a26..a189df41753b8e6fff336786bfda901124b6863f 100644
+--- a/server/src/pages/account/ApiKeysDialog.tsx
++++ b/server/src/pages/account/ApiKeysDialog.tsx
+@@ -1,7 +1,7 @@
+-import { useEffect, useRef, useState } from 'hono/jsx'
++import { useEffect, useMemo, useRef, useState } from 'hono/jsx'
+ import Dialog from './Dialog'
+ import { PortalError, request } from './auth'
+-import { PortalLocale } from './i18n'
++import { PortalLocale, portalText } from './i18n'
+ 
+ interface Grant { clientId: string; scopes: string[] }
+ interface Key {
+@@ -17,6 +17,36 @@ type Action = 'create' | 'rotate' | 'enable' | 'disable' | 'revoke'
+ type Challenge = { challenge: string; required: string[] }
+ const path = '/account/api/keys'
+ 
++function validDirectory(data: Directory) {
++  const scopes = (values: unknown) => Array.isArray(values) && values.every((value) => typeof value === 'string')
++  const timestamp = (ms: number) => Number.isSafeInteger(ms) && ms > 0 && ms <= 8640000000000000
++  return typeof data?.canCreate === 'boolean' && typeof data.passwordRequired === 'boolean' && typeof data.otpRequired === 'boolean' &&
++    Array.isArray(data.apps) && data.apps.every((app) => typeof app?.clientId === 'string' && typeof app.name === 'string' && scopes(app.access)) &&
++    Array.isArray(data.keys) && data.keys.every((item) => typeof item?.id === 'string' && typeof item.name === 'string' &&
++      typeof item.suffix === 'string' && (item.kind === 'login' || item.kind === 'access') &&
++      (item.status === 'active' || item.status === 'disabled') && Number.isSafeInteger(item.generation) &&
++      (item.expiresAt === null || timestamp(item.expiresAt)) && (item.lastUsedAt === null || timestamp(item.lastUsedAt)) &&
++      (item.lastClientId === null || typeof item.lastClientId === 'string') && Array.isArray(item.grants) &&
++      item.grants.every((grant) => typeof grant?.clientId === 'string' && scopes(grant.scopes))) &&
++    Array.isArray(data.events) && data.events.every((entry) => typeof entry?.keyId === 'string' && typeof entry.action === 'string' &&
++      timestamp(entry.createdAt) && (entry.clientId === null || typeof entry.clientId === 'string'))
++}
++
++function RecentActivity({ data, title, events, appName, time }: {
++  data: Directory; title: string; events: Record<string, string>; appName: (id: string) => string; time: (ms: number) => string
++}) {
++  const [expanded, setExpanded] = useState(false)
++  const names = useMemo(() => expanded ? new Map(data.keys.map((item) => [item.id, item.name] as const)) : null, [expanded, data.keys])
++  return <details class='key-activity' onToggle={(event: Event) => setExpanded((event.currentTarget as HTMLDetailsElement).open)}>
++    <summary>{title}</summary>
++    {names && <ol class='session-list' aria-label={title} tabIndex={0}>{data.events.map((entry, i) =>
++      <li class='session-row' key={i}><div class='session-meta'>
++        <strong>{names.get(entry.keyId) || entry.keyId.slice(0, 8)} · {Object.hasOwn(events, entry.action) ? events[entry.action] : '—'} {entry.clientId && appName(entry.clientId)}</strong>
++        <time class='muted' dateTime={new Date(entry.createdAt).toISOString()}>{time(entry.createdAt)}</time>
++      </div></li>)}</ol>}
++  </details>
++}
++
+ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+   accessToken: string; locale: PortalLocale; onClose: () => void
+ }) {
+@@ -26,7 +56,11 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+   const kinds = { login: tr('登录', 'Login'), access: tr('仅 API 调用', 'API access only') }
+   const events: Record<string, string> = { ...kinds, created: labels.create, rotated: labels.rotate,
+     enabled: labels.enable, disabled: labels.disable, revoked: labels.revoke }
+-  const [data, setData] = useState<Directory | null>(null)
++  const [revision, refresh] = useState(0)
++  // Hide the previous account's directory, form and one-time secret before the new effect runs.
++  const read = useMemo(() => new AbortController(), [accessToken, revision])
++  const [snapshot, setSnapshot] = useState<{ owner: AbortController; data: Directory } | null>(null)
++  const data = snapshot?.owner === read ? snapshot.data : null
+   const [action, setAction] = useState<Action | null>(null)
+   const [key, setKey] = useState<Key | null>(null)
+   const [access, setAccess] = useState(false)
+@@ -37,17 +71,33 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+   const [error, setError] = useState('')
+   const lock = useRef(false)
+   const headers = { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/json' }
+-  const time = (ms: number) => new Date(ms).toLocaleString(locale)
+-  const appName = (client: string) => data?.apps.find((a) => a.clientId === client)?.name || client
+-  const load = async () => {
+-    setData(null)
+-    try { setData(await request<Directory>(path, { headers })) }
+-    catch { setError(tr('无法读取密钥，请重新登录后再试。', 'Could not load keys. Sign in again.')) }
+-  }
+-  useEffect(() => { void load() }, [])
++  const time = useMemo(() => {
++    let formatter: Intl.DateTimeFormat
++    return (ms: number) => {
++      formatter ??= new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'numeric', day: 'numeric',
++        hour: 'numeric', minute: 'numeric', second: 'numeric' })
++      return formatter.format(ms)
++    }
++  }, [locale])
++  const appNames = useMemo(() => new Map(data?.apps.map((app) => [app.clientId, app.name] as const)), [data?.apps])
++  const appName = (client: string) => appNames.get(client) || client
+   const choose = (next: Action | null, target: Key | null = null) => {
+     setAction(next); setKey(target); setError(''); setChallenge(null); setAccess(false); setAll(false); setSecret('')
+   }
++  const reload = () => { setError(''); setSecret(''); refresh((value) => value + 1) }
++  useEffect(() => {
++    choose(null); setSnapshot(null)
++    void request<Directory>(path, { headers, signal: read.signal }).then((result) => {
++      if (read.signal.aborted) return
++      if (!validDirectory(result)) throw new Error('INVALID_KEY_DIRECTORY')
++      setSnapshot({ owner: read, data: result })
++    }).catch((err) => {
++      if (!read.signal.aborted) setError(err instanceof PortalError && err.status === 401
++        ? tr('会话已失效，请重新登录。', 'Session expired. Sign in again.')
++        : tr('无法读取密钥，请重试。', 'Could not load keys. Try again.'))
++    })
++    return () => read.abort()
++  }, [read])
+   const submit = async (event: Event) => {
+     event.preventDefault()
+     if (lock.current || !action || !data) return
+@@ -70,6 +120,7 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+       const result = await request<Challenge | { apiKey?: string; id: string }>(path + (challenge ? '/confirm' : ''), {
+         method: 'POST', headers, body: JSON.stringify(fields), redirect: 'error',
+       })
++      if (read.signal.aborted) return
+       if ('challenge' in result) {
+         if (!result.challenge || !Array.isArray(result.required) || !result.required.length ||
+           !result.required.every((n) => ['emailCode', 'smsCode'].includes(n))) throw new Error('INVALID_CHALLENGE')
+@@ -78,8 +129,9 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+       if (!result.id || ((action === 'create' || action === 'rotate') && !/^nak_live_[\w-]{43}$/.test(result.apiKey ?? ''))) throw new Error('INVALID_RESULT')
+       choose(null)
+       if (result.apiKey) setSecret(result.apiKey)
+-      else await load()
++      else reload()
+     } catch (err) {
++      if (read.signal.aborted) return
+       const status = err instanceof PortalError ? err.status : undefined
+       if (status === 401) setError(tr('会话已失效，请重新登录。', 'Session expired. Sign in again.'))
+       else if (status === 429) setError(tr('请求过于频繁，请稍后再试。', 'Too many attempts. Try again later.'))
+@@ -96,11 +148,12 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+     onClick={() => choose(op, item)}>{labels[op]}</button>
+   return <Dialog title={tr('API 密钥', 'API keys')} locale={locale} busy={busy} onClose={onClose} danger={action === 'revoke'}>
+     {error && <p role='alert' class='error-inline'>{error}</p>}
+-    {secret ? <>
++    {data && secret ? <>
+       <p role='status'>{tr('只显示这一次。请将密钥保存到密码管理器。', 'Shown only once. Save this key in a password manager.')}</p>
+       <code class='secret-value'>{secret}</code>
+-      <div class='form-actions'><button class='btn primary' onClick={() => { choose(null); void load() }}>{tr('已保存', 'Saved')}</button></div>
+-    </> : !data ? !error && <p role='status'>{tr('正在读取…', 'Loading…')}</p> : !action ? <>
++      <div class='form-actions'><button class='btn primary' onClick={reload}>{tr('已保存', 'Saved')}</button></div>
++    </> : !data ? error ? <div class='form-actions'><button type='button' class='btn primary' onClick={reload}>{portalText[locale].retry}</button></div>
++      : <p role='status'>{tr('正在读取…', 'Loading…')}</p> : !action ? <>
+       <p class='muted'>{tr('登录密钥只用于身份验证。自动化任务请选「仅 API 调用」。', 'Use login keys for identity, API-only keys for automation.')}</p>
+       <div class='form-actions'><button class='btn primary' disabled={!data.canCreate || !data.apps.length || data.keys.length >= 20}
+         onClick={() => choose('create')}>{labels.create}</button></div>
+@@ -110,15 +163,13 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+         const expired = item.expiresAt !== null && item.expiresAt <= Date.now()
+         return <li class='key-row' key={item.id}><strong>{item.name} · …{item.suffix}</strong>
+           <p>{kinds[item.kind]} · {expired ? tr('已过期', 'Expired') : item.status === 'disabled' ? tr('已停用', 'Disabled') : tr('使用中', 'Active')}</p>
+-          {item.grants.map((grant) => <p class='muted' key={grant.clientId}>{appName(grant.clientId)} · {grant.scopes.join(' ')}</p>)}
++          {item.grants.map((grant) => <p class='muted' key={grant.clientId}>{appName(grant.clientId)}{grant.scopes.length ? ' · ' + grant.scopes.join(' ') : ''}</p>)}
+           <p class='muted'>{tr('到期：', 'Expires: ')}{item.expiresAt ? time(item.expiresAt) : tr('永久', 'Never')}</p>
+-          <p class='muted'>{tr('最近使用：', 'Last used: ')}{item.lastUsedAt ? time(item.lastUsedAt) + ' · ' + appName(item.lastClientId!) : '—'}</p>
++          <p class='muted'>{tr('最近使用：', 'Last used: ')}{item.lastUsedAt ? time(item.lastUsedAt) + (item.lastClientId ? ' · ' + appName(item.lastClientId) : '') : '—'}</p>
+           <div class='form-actions'>{!expired && (item.status === 'active' ? <>{button('rotate', item)}{button('disable', item)}</> : button('enable', item))}{button('revoke', item)}</div>
+         </li>
+       })}</ul>
+-      {!!data.events.length && <details><summary>{tr('最近活动', 'Recent activity')}</summary>
+-        {data.events.map((e, i) => <p key={i} class='muted'>{time(e.createdAt)} · {data.keys.find((k) => k.id === e.keyId)?.name || e.keyId.slice(0, 8)} · {events[e.action]} {e.clientId && appName(e.clientId)}</p>)}
+-      </details>}
++      {!!data.events.length && <RecentActivity data={data} title={tr('最近活动', 'Recent activity')} events={events} appName={appName} time={time} />}
+     </> : <form key={challenge?.challenge || action} onSubmit={submit} method='post' autoComplete='off'>
+       <strong>{labels[action]} {key?.name}</strong>
+       {challenge && <p role='status'>{tr('请输入刚收到的验证码，5 分钟内有效。', 'Enter the code you just received. It expires in 5 minutes.')}</p>}
+diff --git a/server/src/pages/account/Applications.test.tsx b/server/src/pages/account/Applications.test.tsx
+index 655ebfa58b66cf7809df1201f666e36edc193fda..9cf328d089e0f8211b45c50e2cef176310b8bed5 100644
+--- a/server/src/pages/account/Applications.test.tsx
++++ b/server/src/pages/account/Applications.test.tsx
+@@ -1,5 +1,6 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+ import { render } from 'hono/jsx/dom'
++import { createRoot } from 'hono/jsx/dom/client'
+ import { useState } from 'hono/jsx'
+ import { fireEvent, getByRole, waitFor } from '@testing-library/dom'
+ import Applications from './Applications'
+@@ -9,6 +10,32 @@ let container:HTMLDivElement
+ beforeEach(()=>{vi.resetAllMocks();container=document.createElement('div');document.body.appendChild(container)})
+ afterEach(()=>{render(null,container);container.remove()})
+ describe('portal applications',()=>{
++  it('registers cancellation even when leaving before the first animation frame', async () => {
++    vi.mocked(request).mockImplementationOnce(() => new Promise<never>(() => {}))
++    const root = createRoot(container)
++    root.render(<Applications accessToken='token' />)
++    expect(request).toHaveBeenCalledOnce()
++    const signal = vi.mocked(request).mock.calls[0][1]?.signal
++    root.unmount()
++    await waitFor(() => expect(signal?.aborted).toBe(true))
++  })
++  it('accepts an empty first-render catalogue without refetching', async () => {
++    render(<Applications accessToken='token' initialApps={[]} />, container)
++    await waitFor(() => expect(container.textContent).toContain('暂无授权应用'))
++    expect(request).not.toHaveBeenCalled()
++  })
++  it('only retries a failed initial catalogue on demand, rejecting malformed results', async () => {
++    render(<Applications accessToken='token' initialApps={null} />, container)
++    await waitFor(() => expect(getByRole(container, 'alert').textContent).toContain('无法读取应用'))
++    expect(request).not.toHaveBeenCalled()
++    vi.mocked(request).mockResolvedValueOnce({ apps: [{ name: 'Bad', authorized: 'yes' }] }).mockResolvedValueOnce({ apps: [] })
++    fireEvent.click(getByRole(container, 'button', { name: '重试' }))
++    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
++    await waitFor(() => expect(getByRole(container, 'alert').textContent).toContain('无法读取应用'))
++    fireEvent.click(getByRole(container, 'button', { name: '重试' }))
++    await waitFor(() => expect(container.textContent).toContain('暂无授权应用'))
++    expect(request).toHaveBeenCalledTimes(2)
++  })
+   it('filters actual consent and supports keyboard tab changes',async()=>{
+     vi.mocked(request).mockResolvedValue({apps:[{clientId:'a',name:'已授权测试应用',authorized:true},{clientId:'b',name:'公开测试应用',authorized:false}]})
+     render(<Applications accessToken='token'/>,container)
+diff --git a/server/src/pages/account/Applications.tsx b/server/src/pages/account/Applications.tsx
+index c4d47e034c134d7cd5315406a15fb9a7c1f2e195..4aa47d9c4042cc0604c02c29ead70437b1d16352 100644
+--- a/server/src/pages/account/Applications.tsx
++++ b/server/src/pages/account/Applications.tsx
+@@ -1,15 +1,16 @@
+-import { useEffect, useRef, useState } from 'hono/jsx'
+-import { request } from './auth'
++import { useLayoutEffect, useMemo, useRef, useState } from 'hono/jsx'
++import { type PortalApp as App, request } from './auth'
++import ConfirmRemoval from './ConfirmRemoval'
++import DirectoryList from './DirectoryList'
+ import Icon from './Icons'
+ import { PortalLocale, portalText } from './i18n'
+ 
+-interface App {
+-  clientId: string;
+-  name: string;
+-  authorized: boolean;
+-  homepageUrl?: string;
+-  description?: string;
+-}
++const catalogue = (value: unknown): App[] | null => Array.isArray(value) && value.every((app) =>
++  app && typeof app.clientId === 'string' && typeof app.name === 'string' && typeof app.authorized === 'boolean' &&
++  (app.homepageUrl === undefined || typeof app.homepageUrl === 'string') &&
++  (app.description === undefined || typeof app.description === 'string')) ? value : null
++
++const searchText = (app: App) => `${app.name} ${app.description ?? ''}`
+ 
+ const safeHomepage = (url?: string): string => {
+   if (!url) return ''
+@@ -19,48 +20,35 @@ const safeHomepage = (url?: string): string => {
+   } catch { return '' }
+ }
+ 
+-export default function Applications({ accessToken, locale = 'zh', onNotice }: {
++export default function Applications({ accessToken, initialApps, locale = 'zh', onNotice }: {
+   accessToken: string;
++  initialApps?: App[] | null;
+   locale?: PortalLocale;
+   onNotice?: (msg: string) => void;
+ }) {
+   const t = portalText[locale].apps
+-  const [apps, setApps] = useState<App[] | null>(null)
++  // Missing (older server or later navigation) needs a GET; null is a confirmed read failure.
++  const seed = useMemo(() => initialApps === undefined ? undefined : catalogue(initialApps), [initialApps])
++  const [apps, setApps] = useState(seed)
+   const [tab, setTab] = useState<'authorized' | 'all'>('authorized')
+-  const [error, setError] = useState(false)
+-  const [actionError, setActionError] = useState('')
+-  const [revokingId, setRevokingId] = useState<string | null>(null)
++  const [selected, setSelected] = useState<App | null>(null)
+   const [attempt, setAttempt] = useState(0)
+   const tabs = useRef<HTMLDivElement>(null)
+ 
+-  useEffect(() => {
+-    let stale = false
++  // Register cancellation on mount: a fast section switch can precede Hono's next-frame effects.
++  useLayoutEffect(() => {
++    setSelected(null)
++    if (attempt === 0 && seed !== undefined) { setApps(seed); return }
+     const controller = new AbortController()
+-    setApps(null); setError(false); setActionError('')
++    setApps(undefined)
+     void request<{ apps: App[] }>('/account/api/apps', { headers: { Authorization: `Bearer ${accessToken}` }, signal: controller.signal })
+-      .then((value) => { if (!stale) setApps(value.apps) })
+-      .catch(() => { if (!stale) setError(true) })
+-    return () => { stale = true; controller.abort() }
+-  }, [accessToken, attempt])
+-
+-  const revoke = async (clientId: string) => {
+-    if (revokingId) return
+-    setRevokingId(clientId); setActionError('')
+-    try {
+-      await request(`/account/api/apps/${encodeURIComponent(clientId)}/consent`, {
+-        method: 'DELETE',
+-        headers: { Authorization: `Bearer ${accessToken}` },
+-      })
+-      setApps((prev) => prev ? prev.map((item) => item.clientId === clientId ? { ...item, authorized: false } : item) : prev)
+-      onNotice?.(t.revokeSuccess)
+-    } catch {
+-      setActionError(t.revokeFailed)
+-    } finally {
+-      setRevokingId(null)
+-    }
+-  }
++      .then((value) => { if (!controller.signal.aborted) setApps(catalogue(value.apps)) })
++      .catch(() => { if (!controller.signal.aborted) setApps(null) })
++    return () => controller.abort()
++  }, [accessToken, attempt, seed])
+ 
+-  const visible = apps?.filter((app) => tab === 'all' || app.authorized)
++  const authorized = useMemo(() => apps?.filter((app) => app.authorized), [apps])
++  const visible = tab === 'all' ? apps : authorized
+   return <section class='application-card' aria-label={t.sectionAria}>
+     <div class='tabs' role='tablist' aria-label={t.tabsAria} ref={tabs} onKeyDown={(event) => {
+       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+@@ -69,14 +57,16 @@ export default function Applications({ accessToken, locale = 'zh', onNotice }: {
+       setTab(next); (tabs.current?.children[next === 'all' ? 1 : 0] as HTMLElement)?.focus()
+     }}>
+       {(['authorized', 'all'] as const).map((key) => <button key={key} id={`tab-${key}`} role='tab' aria-controls='app-panel'
+-        aria-selected={tab === key ? 'true' : 'false'} tabIndex={tab === key ? 0 : -1} onClick={() => setTab(key)}>{key === 'all' ? t.tabAll : t.tabAuthorized}</button>)}
++        aria-selected={tab === key ? 'true' : 'false'} tabIndex={tab === key ? 0 : -1} onClick={() => setTab(key)}>
++        {key === 'all' ? t.tabAll : t.tabAuthorized}
++        {apps && <span aria-hidden='true'>{key === 'all' ? apps.length : authorized?.length}</span>}
++      </button>)}
+     </div>
+     <div id='app-panel' role='tabpanel' aria-labelledby={`tab-${tab}`} tabIndex={0}>
+-      {actionError && <p class='error-inline' role='alert'>{actionError}</p>}
+-      {error ? <div class='empty' role='alert'><p>{t.loadError}</p><button class='btn' onClick={() => setAttempt(attempt + 1)}>{portalText[locale].retry}</button></div>
++      {apps === null ? <div class='empty' role='alert'><p>{t.loadError}</p><button class='btn' onClick={() => setAttempt(attempt + 1)}>{portalText[locale].retry}</button></div>
+         : !apps ? <div class='empty' role='status'>{t.loading}</div>
+           : !visible?.length ? <div class='empty'><Icon name='apps' /><p>{tab === 'all' ? t.emptyAll : t.emptyAuthorized}</p></div>
+-            : <ul class='application-list'>{visible.map((app) => {
++            : <DirectoryList key={tab} items={visible} locale={locale} label={t.search} searchText={searchText} renderRow={(app) => {
+               const home = safeHomepage(app.homepageUrl)
+               return <li key={app.clientId}>
+                 <Icon name='apps' />
+@@ -87,13 +77,25 @@ export default function Applications({ accessToken, locale = 'zh', onNotice }: {
+                 <div class='app-actions'>
+                   {home && <a class='btn' href={home} target='_blank' rel='noopener noreferrer'>{t.openApp}</a>}
+                   <span class={app.authorized ? 'positive' : 'muted'}>{app.authorized ? t.authorized : t.unauthorized}</span>
+-                  {app.authorized && <button type='button' class='btn danger' disabled={revokingId !== null}
+-                    aria-label={`${t.revoke} ${app.name}`} onClick={() => { void revoke(app.clientId) }}>
+-                    {revokingId === app.clientId ? t.revoking : t.revoke}
++                  {app.authorized && <button type='button' class='btn danger'
++                    aria-label={`${t.revoke} ${app.name}`} onClick={() => setSelected(app)}>
++                    {t.revoke}
+                   </button>}
+                 </div>
+               </li>
+-            })}</ul>}
++            }} />}
+     </div>
++    {selected && <ConfirmRemoval locale={locale} target={selected.name} title={t.revoke} description={t.confirm}
++      pending={t.revoking} failure={t.revokeFailed} onClose={() => setSelected(null)}
++      submit={async () => {
++        const result = await request<{ success: boolean }>(`/account/api/apps/${encodeURIComponent(selected.clientId)}/consent`, {
++          method: 'DELETE', headers: { Authorization: `Bearer ${accessToken}` },
++        })
++        if (result.success !== true) throw new Error('Unconfirmed consent revocation')
++      }}
++      onSuccess={() => {
++        setApps((prev) => prev?.map((app) => app.clientId === selected.clientId ? { ...app, authorized: false } : app) ?? null)
++        setSelected(null); onNotice?.(t.revokeSuccess)
++      }} />}
+   </section>
+ }
+diff --git a/server/src/pages/account/AuthDialog.test.tsx b/server/src/pages/account/AuthDialog.test.tsx
+index 34ba2d74790eeb8478e207caab55b0b5a26da2b5..25783951f24fdf0c448e36fd4d4f78ebd53740ab 100644
+--- a/server/src/pages/account/AuthDialog.test.tsx
++++ b/server/src/pages/account/AuthDialog.test.tsx
+@@ -5,6 +5,9 @@ import { fireEvent, getByRole, waitFor } from '@testing-library/dom'
+ import AuthDialog from './AuthDialog'
+ import * as auth from './auth'
+ import { View } from '../hooks'
++// Transform the real forms during collection, outside Testing Library's interaction timeout.
++// AccountLoading.test.tsx covers the cold import boundary separately.
++import '../Main'
+ 
+ vi.mock('./auth', async (original) => ({
+   ...await original<typeof import('./auth')>(),
+@@ -56,6 +59,20 @@ async function signIn() {
+ const success = { redirectUri: config.redirectUri, state: 'state', code: 'code' }
+ 
+ describe('embedded portal authentication', () => {
++  it('aborts the pending initialization read on close without mounting a late form', async () => {
++    let resolve!: (value: unknown) => void
++    vi.mocked(auth.request).mockImplementationOnce(() => new Promise((done) => { resolve = done }))
++    mount()
++    await waitFor(() => expect(auth.request).toHaveBeenCalledTimes(1))
++    const signal = vi.mocked(auth.request).mock.calls[0][1]!.signal!
++    expect(getByRole(container, 'status').textContent).toContain('正在加载')
++    fireEvent.click(getByRole(container, 'button', { name: '关闭弹窗' }))
++    await waitFor(() => expect(signal.aborted).toBe(true))
++    resolve({ initialProps, locale: 'en' })
++    await new Promise((done) => setTimeout(done, 0))
++    expect(container.querySelector('dialog,form')).toBeNull()
++    expect(authenticated).not.toHaveBeenCalled()
++  })
+   it('switches login and registration inside the same page', async () => {
+     mount()
+     await waitFor(() => expect(getByRole(container, 'button', { name: 'Create a new account' })).toBeTruthy())
+diff --git a/server/src/pages/account/AuthDialog.tsx b/server/src/pages/account/AuthDialog.tsx
+index f9d0001b6fee6f47f0c5ec41166307d6e2544476..da4473bcedf68f4b0ad7479e11d017b7647c2261 100644
+--- a/server/src/pages/account/AuthDialog.tsx
++++ b/server/src/pages/account/AuthDialog.tsx
+@@ -1,6 +1,5 @@
+ import { useEffect, useState } from 'hono/jsx'
+-import Main from '../Main'
+-import { AuthRuntime, AuthRuntimeContext } from '../tools/authRuntime'
++import type { AuthRuntime } from '../tools/authRuntime'
+ import Dialog from './Dialog'
+ import * as auth from './auth'
+ import { PortalLocale, portalText } from './i18n'
+@@ -14,11 +13,12 @@ export default function AuthDialog({ config, signup, policy, locale = 'zh', onCl
+   onAuthenticated: (token: string, user: auth.Profile) => void;
+ }) {
+   const t = portalText[locale].authDialog
+-  const [runtime, setRuntime] = useState<AuthRuntime | null>(null)
++  const [view, setView] = useState<{ Main: typeof import('../Main').EmbeddedMain; runtime: AuthRuntime } | null>(null)
+   const [error, setError] = useState('')
+   const [completing, setCompleting] = useState(false)
+   useEffect(() => {
+     let active = true
++    const controller = new AbortController()
+     let flow: AuthRuntime | null = null
+     let finishing = false
+     let authenticated = Boolean(policy)
+@@ -48,25 +48,31 @@ export default function AuthDialog({ config, signup, policy, locale = 'zh', onCl
+     const start = async () => {
+       try {
+         const url = await auth.beginAuthorization(config, policy, signup, () => active)
++        if (!active) return
+         // Interactive view returns the same server-validated flags as standalone authentication.
+         url.pathname = '/identity/v1/view/authorize'
+-        const response = await auth.request<{ initialProps: Record<string, unknown>; locale: string }>(url.href, {
+-          headers: { Accept: 'application/json' },
+-        })
++        const [{ EmbeddedMain }, response] = await Promise.all([
++          import('../Main'),
++          auth.request<{ initialProps: Record<string, unknown>; locale: string }>(url.href, {
++            headers: { Accept: 'application/json' }, signal: controller.signal,
++          }),
++        ])
+         if (!active) return
+         url.searchParams.set('locale', response.locale)
+         flow = {
+           url, initialProps: response.initialProps, active: true, complete: (href) => { void complete(href) },
+           close: () => { if (active) onClose() },
+         }
+-        setRuntime(flow)
++        setView({ Main: EmbeddedMain, runtime: flow })
+       } catch {
++        controller.abort()
+         if (active) setError(t.loadError)
+       }
+     }
+     void start()
+     return () => {
+       active = false
++      controller.abort()
+       if (flow) flow.active = false
+       auth.cancelAuthorization()
+       if (!authenticated) auth.clearSession()
+@@ -77,8 +83,8 @@ export default function AuthDialog({ config, signup, policy, locale = 'zh', onCl
+     : policy === 'manage_recovery_code' ? portalText[locale].manageRecoveryCode : t.title
+   return <Dialog title={title} locale={locale} heading={false} onClose={onClose}>
+     {policy && <p class='muted'>{t.reauth}</p>}
+-    {error ? <p class='error-inline' role='alert'>{error}</p> : completing ? <p role='status'>{t.completing}</p> : runtime
+-      ? <AuthRuntimeContext.Provider value={runtime}><Main /></AuthRuntimeContext.Provider>
++    {error ? <p class='error-inline' role='alert'>{error}</p> : completing ? <p role='status'>{t.completing}</p> : view
++      ? <view.Main runtime={view.runtime} />
+       : <p role='status'>{t.loading}</p>}
+   </Dialog>
+ }
+diff --git a/server/src/pages/account/ConfirmRemoval.tsx b/server/src/pages/account/ConfirmRemoval.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..226cd71968dbb8554db708c8300c8718c805bbba
+--- /dev/null
++++ b/server/src/pages/account/ConfirmRemoval.tsx
+@@ -0,0 +1,43 @@
++import { useEffect, useRef, useState } from 'hono/jsx'
++import Dialog from './Dialog'
++import { type PortalLocale, portalText } from './i18n'
++
++export default function ConfirmRemoval({ locale, target, title, description, pending, failure, submit, onSuccess, onClose }: {
++  locale: PortalLocale
++  target: string
++  title: string
++  description: string
++  pending: string
++  failure: string
++  submit: () => Promise<void>
++  onSuccess: () => void
++  onClose: () => void
++}) {
++  const [busy, setBusy] = useState(false)
++  const [failed, setFailed] = useState(false)
++  const active = useRef(true)
++  const submitting = useRef(false)
++  useEffect(() => () => { active.current = false }, [])
++  const confirm = async () => {
++    if (submitting.current) return
++    submitting.current = true
++    setBusy(true); setFailed(false)
++    try {
++      await submit()
++    } catch {
++      submitting.current = false
++      if (active.current) { setBusy(false); setFailed(true) }
++      return
++    }
++    if (active.current) onSuccess()
++  }
++  return <Dialog title={title} locale={locale} danger busy={busy} onClose={onClose}>
++    <p><strong>{target}</strong></p>
++    <p class='muted'>{description}</p>
++    {failed && <p class='error-inline' role='alert'>{failure}</p>}
++    <div class='form-actions'>
++      <button class='btn' type='button' disabled={busy} onClick={onClose}>{portalText[locale].security.cancel}</button>
++      <button class='btn danger-solid' type='button' disabled={busy} onClick={() => void confirm()}>{busy ? pending : title}</button>
++    </div>
++  </Dialog>
++}
+diff --git a/server/src/pages/account/DirectoryList.test.tsx b/server/src/pages/account/DirectoryList.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab758e60e239a618ca6473fb389615e5e1905a98
+--- /dev/null
++++ b/server/src/pages/account/DirectoryList.test.tsx
+@@ -0,0 +1,105 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { render } from 'hono/jsx/dom'
++import { fireEvent, getByRole, queryByRole, waitFor } from '@testing-library/dom'
++import Applications from './Applications'
++import HostedVault from './HostedVault'
++import { request } from './auth'
++
++vi.mock('./auth', () => ({ request: vi.fn() }))
++let container: HTMLDivElement
++const notice = vi.fn()
++const apps = Array.from({ length: 100 }, (_, i) => ({
++  name: `App ${i}`, clientId: `app-${i}`, authorized: i !== 99,
++  description: i === 76 ? 'Image editor' : '', homepageUrl: i === 0 ? 'javascript:alert(1)' : 'https://example.test/',
++}))
++const accounts = Array.from({ length: 11 }, (_, i) => ({
++  id: `account-${i}`, label: `Work ${i}`, platformName: 'Example', accountHint: `hint-${i}`, aiPolicy: 'confirm',
++  endpointUrl: 'https://private.example.test/',
++}))
++const search = (value: string) => fireEvent.input(getByRole(container, 'searchbox'), { target: { value } })
++const button = (name: string, root: HTMLElement = container) => getByRole(root, 'button', { name })
++const rows = () => container.querySelectorAll('.application-list li')
++
++beforeEach(() => {
++  vi.resetAllMocks()
++  HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', '') }
++  HTMLDialogElement.prototype.close = function () { this.removeAttribute('open') }
++  container = document.createElement('div'); document.body.appendChild(container)
++})
++afterEach(() => { render(null, container); container.remove() })
++
++describe('local directory interactions', () => {
++  it('bounds the rendered rows, searches descriptions and resets to the first page on tab switch', async () => {
++    vi.mocked(request).mockResolvedValue({ apps })
++    render(<Applications accessToken='access' />, container)
++    await waitFor(() => expect(rows()).toHaveLength(10))
++    expect(getByRole(container, 'status').textContent).toBe('1–10 / 99')
++    expect(rows()[0].querySelector('a')).toBeNull()
++    expect(rows()[1].querySelector('a')?.rel).toBe('noopener noreferrer')
++    fireEvent.click(button('下一页'))
++    await waitFor(() => expect(rows()[0].textContent).toContain('App 10'))
++    search('  EDITOR  ')
++    await waitFor(() => expect(rows()).toHaveLength(1))
++    expect(rows()[0].textContent).toContain('App 76')
++    search('App 99')
++    await waitFor(() => expect(getByRole(container, 'status').textContent).toBe('没有匹配项'))
++    expect(rows()).toHaveLength(0)
++    fireEvent.click(button('清除搜索'))
++    await waitFor(() => expect(rows()).toHaveLength(10))
++    expect(document.activeElement).toBe(getByRole(container, 'searchbox'))
++    fireEvent.click(button('下一页'))
++    await waitFor(() => expect(rows()[0].textContent).toContain('App 10'))
++    fireEvent.click(getByRole(container, 'tab', { name: '全部应用' }))
++    await waitFor(() => expect(getByRole(container, 'status').textContent).toBe('1–10 / 100'))
++    expect(request).toHaveBeenCalledTimes(1)
++  })
++
++  it('does not revoke on cancel, blocks duplicate submits and only accepts an explicit receipt', async () => {
++    vi.mocked(request).mockResolvedValueOnce({ apps: apps.slice(0, 1) }).mockResolvedValueOnce({ success: false })
++    render(<Applications accessToken='access' onNotice={notice} />, container)
++    const revoke = await waitFor(() => button('撤销授权 App 0'))
++    revoke.focus(); fireEvent.click(revoke)
++    await waitFor(() => expect(getByRole(container, 'dialog').textContent).toContain('App 0'))
++    fireEvent.click(button('取消'))
++    await waitFor(() => expect(queryByRole(container, 'dialog')).toBeNull())
++    expect(document.activeElement).toBe(revoke)
++    expect(request).toHaveBeenCalledTimes(1)
++    fireEvent.click(revoke)
++    const submit = await waitFor(() => button('撤销授权', getByRole(container, 'dialog')))
++    fireEvent.click(submit)
++    await waitFor(() => expect(getByRole(container, 'alert').textContent).toContain('撤销授权未完成'))
++    expect(rows()).toHaveLength(1)
++    expect(notice).not.toHaveBeenCalled()
++    vi.mocked(request).mockResolvedValueOnce({ success: true })
++    fireEvent.click(submit); fireEvent.click(submit)
++    await waitFor(() => expect(container.textContent).toContain('暂无授权应用'))
++    expect(request).toHaveBeenCalledTimes(3)
++    expect(notice).toHaveBeenCalledExactlyOnceWith('已撤销应用授权')
++  })
++
++  it('uses only displayed fields in vault searches and clamps the last page on a matching deletion', async () => {
++    vi.mocked(request).mockResolvedValueOnce({ accounts }).mockResolvedValueOnce({ deleted: true, id: 'account-0' })
++      .mockResolvedValueOnce({ deleted: true, id: 'account-10' })
++    render(<HostedVault accessToken='access' locale='en' onNotice={notice} />, container)
++    await waitFor(() => expect(rows()).toHaveLength(10))
++    search('private.example')
++    await waitFor(() => expect(getByRole(container, 'status').textContent).toBe('No matches'))
++    search('HINT-10')
++    await waitFor(() => expect(rows()).toHaveLength(1))
++    search('')
++    fireEvent.click(await waitFor(() => button('Next page')))
++    fireEvent.click(await waitFor(() => button('Remove Work 10 · Example')))
++    const dialog = await waitFor(() => getByRole(container, 'dialog'))
++    fireEvent.click(button('Remove', dialog))
++    await waitFor(() => expect(getByRole(dialog, 'alert').textContent).toContain('Could not remove'))
++    expect(notice).not.toHaveBeenCalled()
++    expect(rows()[0].textContent).toContain('Work 10')
++    fireEvent.click(button('Remove', dialog))
++    await waitFor(() => expect(getByRole(container, 'status').textContent).toBe('1–10 / 10'))
++    expect(notice).toHaveBeenCalledExactlyOnceWith('Removed from cloud vault')
++    expect(request).toHaveBeenLastCalledWith('/api/vault/v1/accounts/account-10', {
++      method: 'DELETE', headers: { Authorization: 'Bearer access' },
++    })
++    expect(request).toHaveBeenCalledTimes(3)
++  })
++})
+diff --git a/server/src/pages/account/DirectoryList.tsx b/server/src/pages/account/DirectoryList.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..92e92682c707ada75d39adcebeaf5c2bef63e708
+--- /dev/null
++++ b/server/src/pages/account/DirectoryList.tsx
+@@ -0,0 +1,53 @@
++import { type Child, useMemo, useRef, useState } from 'hono/jsx'
++import Icon from './Icons'
++import { type PortalLocale, portalText } from './i18n'
++
++const pageSize = 10
++
++export default function DirectoryList<T>({ items, locale, label, searchText, renderRow }: {
++  items: T[]
++  locale: PortalLocale
++  label: string
++  searchText: (item: T) => string
++  renderRow: (item: T) => Child
++}) {
++  const t = portalText[locale].directory
++  const [query, setQuery] = useState('')
++  const [page, setPage] = useState(0)
++  const start = useRef<HTMLDivElement>(null)
++  const input = useRef<HTMLInputElement>(null)
++  const filter = query.trim().toLowerCase()
++  const matches = useMemo(() => filter ? items.filter((item) => searchText(item).toLowerCase().includes(filter)) : items,
++    [items, searchText, filter])
++  // A successful removal can eliminate the last page, including during a search.
++  const last = Math.max(0, Math.ceil(matches.length / pageSize) - 1)
++  const current = Math.min(page, last)
++  const offset = current * pageSize
++  const end = Math.min(offset + pageSize, matches.length)
++  const showPage = (index: number) => {
++    setPage(index)
++    const workspace = start.current?.closest('main')
++    if (workspace?.scrollTop) workspace.scrollTop = 0
++  }
++
++  return <div class='directory' ref={start}>
++    <div class='directory-toolbar'>
++      <label class='directory-search'>
++        <Icon name='search' />
++        <input type='search' ref={input} aria-label={label} placeholder={label} autoComplete='off' value={query}
++          onInput={(event) => { setQuery((event.currentTarget as HTMLInputElement).value); showPage(0) }} />
++      </label>
++      <div class='directory-pages'>
++        <span role='status' aria-atomic='true'>{matches.length ? `${offset + 1}–${end} / ${matches.length}` : t.noMatches}</span>
++        {last > 0 && <>
++          <button type='button' class='btn' aria-label={t.previous} disabled={!current} onClick={() => showPage(current - 1)}><Icon name='back' /></button>
++          <button type='button' class='btn' aria-label={t.next} disabled={current === last} onClick={() => showPage(current + 1)}><Icon name='arrow' /></button>
++        </>}
++      </div>
++    </div>
++    {matches.length ? <ul class='application-list'>{matches.slice(offset, end).map(renderRow)}</ul>
++      : <div class='empty'><Icon name='search' /><button type='button' class='btn' onClick={() => {
++        setQuery(''); showPage(0); input.current?.focus()
++      }}>{t.clear}</button></div>}
++  </div>
++}
+diff --git a/server/src/pages/account/HostedVault.tsx b/server/src/pages/account/HostedVault.tsx
+index af9c49833c24bc04927f37f46a3488fa805b097a..9bb2b0a25110a4cf52e8a89d6f31bdac87d31830 100644
+--- a/server/src/pages/account/HostedVault.tsx
++++ b/server/src/pages/account/HostedVault.tsx
+@@ -1,5 +1,7 @@
+-import { useEffect, useState } from 'hono/jsx'
++import { useLayoutEffect, useState } from 'hono/jsx'
+ import { request } from './auth'
++import ConfirmRemoval from './ConfirmRemoval'
++import DirectoryList from './DirectoryList'
+ import Icon from './Icons'
+ import { PortalLocale, portalText } from './i18n'
+ 
+@@ -15,6 +17,8 @@ interface HostedAccountItem {
+   updatedAt: number
+ }
+ 
++const searchText = (item: HostedAccountItem) => `${item.label} ${item.platformName} ${item.accountHint ?? ''}`
++
+ export default function HostedVault({ accessToken, locale = 'zh', onNotice }: {
+   accessToken: string
+   locale?: PortalLocale
+@@ -23,50 +27,30 @@ export default function HostedVault({ accessToken, locale = 'zh', onNotice }: {
+   const t = portalText[locale].vault
+   const [accounts, setAccounts] = useState<HostedAccountItem[] | null>(null)
+   const [error, setError] = useState(false)
+-  const [actionError, setActionError] = useState('')
+-  const [removingId, setRemovingId] = useState<string | null>(null)
++  const [selected, setSelected] = useState<HostedAccountItem | null>(null)
+   const [attempt, setAttempt] = useState(0)
+ 
+-  useEffect(() => {
+-    let stale = false
++  useLayoutEffect(() => {
+     const controller = new AbortController()
+-    setAccounts(null); setError(false); setActionError('')
++    setAccounts(null); setError(false); setSelected(null)
+     void request<{ accounts: HostedAccountItem[] }>('/api/vault/v1/accounts', {
+       headers: { Authorization: `Bearer ${accessToken}` },
+       signal: controller.signal,
+     })
+-      .then((value) => { if (!stale) setAccounts(value.accounts) })
+-      .catch(() => { if (!stale) setError(true) })
+-    return () => { stale = true; controller.abort() }
++      .then((value) => { if (!controller.signal.aborted) setAccounts(value.accounts) })
++      .catch(() => { if (!controller.signal.aborted) setError(true) })
++    return () => controller.abort()
+   }, [accessToken, attempt])
+ 
+-  const remove = async (id: string) => {
+-    if (removingId) return
+-    setRemovingId(id); setActionError('')
+-    try {
+-      await request(`/api/vault/v1/accounts/${encodeURIComponent(id)}`, {
+-        method: 'DELETE',
+-        headers: { Authorization: `Bearer ${accessToken}` },
+-      })
+-      setAccounts((prev) => prev ? prev.filter((item) => item.id !== id) : prev)
+-      onNotice?.(t.removeSuccess)
+-    } catch {
+-      setActionError(t.removeFailed)
+-    } finally {
+-      setRemovingId(null)
+-    }
+-  }
+-
+   const policyLabel = (policy: HostedAccountItem['aiPolicy']) =>
+     policy === 'allow' ? t.policyAllow : policy === 'confirm' ? t.policyConfirm : t.policyDeny
+ 
+   return <section class='application-card' aria-label={t.sectionAria}>
+     <div>
+-      {actionError && <p class='error-inline' role='alert'>{actionError}</p>}
+       {error ? <div class='empty' role='alert'><p>{t.loadError}</p><button class='btn' onClick={() => setAttempt(attempt + 1)}>{portalText[locale].retry}</button></div>
+         : !accounts ? <div class='empty' role='status'>{t.loading}</div>
+           : !accounts.length ? <div class='empty'><Icon name='vault' /><p>{t.empty}</p></div>
+-            : <ul class='application-list'>{accounts.map((item) => (
++            : <DirectoryList items={accounts} locale={locale} label={t.search} searchText={searchText} renderRow={(item) => (
+               <li key={item.id}>
+                 <Icon name='devices' />
+                 <div class='app-info'>
+@@ -78,14 +62,26 @@ export default function HostedVault({ accessToken, locale = 'zh', onNotice }: {
+                   <button
+                     type='button'
+                     class='btn danger'
+-                    disabled={removingId !== null}
+-                    onClick={() => void remove(item.id)}
++                    aria-label={`${t.remove} ${item.label} · ${item.platformName}`}
++                    onClick={() => setSelected(item)}
+                   >
+-                    {removingId === item.id ? t.removing : t.remove}
++                    {t.remove}
+                   </button>
+                 </div>
+               </li>
+-            ))}</ul>}
++            )} />}
+     </div>
++    {selected && <ConfirmRemoval locale={locale} target={`${selected.label} · ${selected.platformName}`} title={t.remove}
++      description={t.confirm} pending={t.removing} failure={t.removeFailed} onClose={() => setSelected(null)}
++      submit={async () => {
++        const result = await request<{ deleted: boolean; id: string }>(`/api/vault/v1/accounts/${encodeURIComponent(selected.id)}`, {
++          method: 'DELETE', headers: { Authorization: `Bearer ${accessToken}` },
++        })
++        if (result.deleted !== true || result.id !== selected.id) throw new Error('Unconfirmed vault removal')
++      }}
++      onSuccess={() => {
++        setAccounts((prev) => prev?.filter((item) => item.id !== selected.id) ?? null)
++        setSelected(null); onNotice?.(t.removeSuccess)
++      }} />}
+   </section>
+ }
+diff --git a/server/src/pages/account/Icons.tsx b/server/src/pages/account/Icons.tsx
+index 54e9a62cc1721123936871966b0b891eac962de6..c319a502da2df3062418563a5a079a748ebddba7 100644
+--- a/server/src/pages/account/Icons.tsx
++++ b/server/src/pages/account/Icons.tsx
+@@ -15,6 +15,8 @@ const paths: Record<string, string> = {
+   activity: 'M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5m4-1v5l3 2',
+   delete: 'M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7',
+   arrow: 'm9 6 6 6-6 6',
++  back: 'm15 6-6 6 6 6',
++  search: 'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6',
+   camera: 'M3 7h4l2-3h6l2 3h4v13H3zM16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0',
+   globe: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M3 12h18M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18',
+   support: 'M4 13v-2a8 8 0 0 1 16 0v2M4 11H2v7h4v-7zM20 11h2v7h-4v-7zM20 18v3h-8',
+diff --git a/server/src/pages/account/ProfileActions.tsx b/server/src/pages/account/ProfileActions.tsx
+index b7b6604492796a827bcbcce811d4e2dbb5190b55..c7762c2aaaea86fa34bb99c4d83223c614a28c64 100644
+--- a/server/src/pages/account/ProfileActions.tsx
++++ b/server/src/pages/account/ProfileActions.tsx
+@@ -53,7 +53,12 @@ export default function ProfileActions({
+         <SocialAccounts accessToken={accessToken} initialStatus={initialSocial} locale={locale} />
+       </section>
+       <section aria-labelledby='protection-title'>
+-        <h2 id='protection-title'>{t.protection}</h2>
++        <div class='protection-heading'>
++          <h2 id='protection-title'>{t.protection}</h2>
++          {typeof user.otpEnabled === 'boolean' && <span class={user.otpEnabled ? 'positive' : 'muted'}>
++            {user.otpEnabled ? t.authenticatorOn : t.authenticatorOff}
++          </span>}
++        </div>
+         {action('shield', user.otpEnabled ? t.disableOtp : t.enableOtp,
+           () => openSecurity(user.otpEnabled ? 'otp-disable' : 'otp-enable'), user.otpEnabled === false)}
+         {action('password', t.changePassword, () => openSecurity('password'))}
+diff --git a/server/src/pages/account/SecurityDialog.tsx b/server/src/pages/account/SecurityDialog.tsx
+index 66280950eee0a8f583c3ddc6eeeb990d53eda2a7..08136ed131b0c8f77add210a66ef1aa5606d64e9 100644
+--- a/server/src/pages/account/SecurityDialog.tsx
++++ b/server/src/pages/account/SecurityDialog.tsx
+@@ -1,8 +1,7 @@
+ import { useEffect, useRef, useState } from 'hono/jsx'
+ import Dialog from './Dialog'
+ import * as auth from './auth'
+-import { passwordField } from '../tools/form'
+-import { validateError } from '../tools/locale'
++import { meetsPasswordPolicy } from '../tools/passwordPolicy'
+ import { PortalLocale, portalText } from './i18n'
+ import { Challenge, SecurityAction, SecurityRequestError, startVerification, completeVerification } from './securityRequest'
+ 
+@@ -65,7 +64,9 @@ export default function SecurityDialog({ action, accessToken, locale = 'zh', onC
+       const uri = challenge.setup.uri
+       const canvas = qr.current
+       void import('qrcode')
+-        .then(({ toCanvas }) => toCanvas(canvas, uri, { width: 192, margin: 2 }))
++        .then(({ toCanvas }) => {
++          if (active.current && canvas === qr.current && canvas.isConnected) return toCanvas(canvas, uri, { width: 192, margin: 2 })
++        })
+         .catch(() => { if (active.current && canvas === qr.current) setError(t.qrError) })
+     }
+   }, [challenge, step])
+@@ -83,11 +84,11 @@ export default function SecurityDialog({ action, accessToken, locale = 'zh', onC
+     const submitted = Object.fromEntries(new FormData(event.currentTarget as HTMLFormElement))
+     if (!challenge && action === 'password') {
+       if (submitted.newPassword !== submitted.confirmPassword) { setError(t.passwordMismatch); return }
+-      if (!passwordField(locale).isValidSync(submitted.newPassword)) { setError(validateError.passwordFormat[locale]); return }
++      if (!meetsPasswordPolicy(submitted.newPassword)) { setError(t.passwordHelp); return }
+       if (submitted.password === submitted.newPassword) { setError(t.samePassword); return }
+     }
+     if (Object.entries(submitted).some(([name, value]) => codeFields.has(name) && !/^\d{6}$/.test(String(value)))) {
+-      setError(validateError.verificationCodeLengthIssue[locale]); return
++      setError(t.codeFormat); return
+     }
+     if (challenge?.setup && step === 1) { setStep(2); setError(''); return }
+     submitting.current = true
+diff --git a/server/src/pages/account/SessionsDialog.test.tsx b/server/src/pages/account/SessionsDialog.test.tsx
+index 3291274efac8b9cceb0024ec5dd0892f24342c28..2e19fab4b3c86fc50308ff343277370acf5a5741 100644
+--- a/server/src/pages/account/SessionsDialog.test.tsx
++++ b/server/src/pages/account/SessionsDialog.test.tsx
+@@ -1,15 +1,18 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+-import { render } from 'hono/jsx/dom'
+-import { fireEvent, getByRole, waitFor } from '@testing-library/dom'
++import { createRoot, type Root } from 'hono/jsx/dom/client'
++import { fireEvent, getByRole, queryByRole, waitFor } from '@testing-library/dom'
+ import SessionsDialog from './SessionsDialog'
+ import * as auth from './auth'
+ 
+ vi.mock('./auth', () => ({ request: vi.fn(), clearSession: vi.fn() }))
+ 
+ let container: HTMLDivElement
++let root: Root
+ const revoked = vi.fn()
+ const closed = vi.fn()
+ const api = vi.mocked(auth.request)
++const session = { sessionId: 'a'.repeat(64), clientId: 'fixture-app', appName: 'Fixture App', expiresAt: 2000000000 }
++const deletion = { method: 'DELETE', headers: { Authorization: 'Bearer fixture' }, signal: expect.any(AbortSignal) }
+ 
+ beforeEach(() => {
+   vi.resetAllMocks()
+@@ -17,18 +20,21 @@ beforeEach(() => {
+   HTMLDialogElement.prototype.close = function () { this.removeAttribute('open') }
+   container = document.createElement('div')
+   document.body.appendChild(container)
++  root = createRoot(container)
+ })
+ 
+-afterEach(() => {
+-  render(null, container)
++afterEach(async () => {
++  root.unmount()
++  await waitFor(() => expect(container.childElementCount).toBe(0))
+   container.remove()
++  vi.restoreAllMocks()
+ })
+ 
+-const mount = (locale: 'zh' | 'en' = 'zh') => render(
++const mount = (locale: 'zh' | 'en' = 'zh') => root.render(
+   <SessionsDialog accessToken='fixture' locale={locale} onClose={closed} onRevokedCurrent={revoked} />,
+-  container,
+ )
+-const button = (name: string) => getByRole(container, 'button', { name })
++const button = (name: string | RegExp) => getByRole(container, 'button', { name })
++const range = () => getByRole(container, 'status').textContent
+ 
+ describe('portal session management', () => {
+   it('can confirm account-wide sign-out even when the app session list is empty', async () => {
+@@ -47,11 +53,13 @@ describe('portal session management', () => {
+     let acknowledge!: (value: { success: boolean }) => void
+     api.mockImplementationOnce(() => new Promise((resolve) => { acknowledge = resolve }) as ReturnType<typeof auth.request>)
+     fireEvent.click(button('退出所有会话'))
+-    await waitFor(() => expect(button('确认退出所有会话')).toBeTruthy())
+-    fireEvent.click(button('确认退出所有会话'))
+-    expect(api).toHaveBeenLastCalledWith('/account/api/sessions', {
+-      method: 'DELETE', headers: { Authorization: 'Bearer fixture' },
+-    })
++    const confirm = await waitFor(() => button('确认退出所有会话'))
++    fireEvent.click(confirm); fireEvent.click(confirm)
++    expect(api).toHaveBeenCalledTimes(2)
++    expect(api).toHaveBeenLastCalledWith('/account/api/sessions', deletion)
++    await waitFor(() => expect(button('取消').hasAttribute('disabled')).toBe(true))
++    fireEvent(getByRole(container, 'dialog'), new Event('cancel', { cancelable: true }))
++    expect(closed).not.toHaveBeenCalled()
+     expect(auth.clearSession).not.toHaveBeenCalled()
+     expect(revoked).not.toHaveBeenCalled()
+     acknowledge({ success: true })
+@@ -71,18 +79,117 @@ describe('portal session management', () => {
+     expect(revoked).not.toHaveBeenCalled()
+   })
+ 
+-  it('revokes one app renewal without implying a device signed out', async () => {
+-    api.mockResolvedValueOnce({
+-      sessions: [{ sessionId: 'fixture-id', clientId: 'fixture-app', appName: 'Fixture App', expiresAt: 2000000000 }],
+-    }).mockResolvedValueOnce({ success: true })
++  it('retries only the read and keeps the account-wide option available after a malformed list', async () => {
++    api.mockRejectedValueOnce(new Error('offline'))
++      .mockResolvedValueOnce({ sessions: [{ ...session, expiresAt: 1e16 }] })
++      .mockResolvedValueOnce({ sessions: [{ ...session, appName: '' }] })
++    mount('en')
++    fireEvent.click(await waitFor(() => button('Retry')))
++    await waitFor(() => expect(api).toHaveBeenCalledTimes(2))
++    expect(await waitFor(() => getByRole(container, 'alert'))).toBeTruthy()
++    expect(button('Sign out all sessions')).toBeTruthy()
++    fireEvent.click(button('Retry'))
++    await waitFor(() => expect(button(/^Revoke renewal fixture-app/)).toBeTruthy())
++    expect(api).toHaveBeenCalledTimes(3)
++    for (const [url, options] of api.mock.calls) {
++      expect(url).toBe('/account/api/sessions')
++      expect(options?.method).toBeUndefined()
++    }
++  })
++
++  it('confirms one renewal by name and expiry, restores focus on Escape and submits only once', async () => {
++    api.mockResolvedValueOnce({ sessions: [session] }).mockResolvedValueOnce({ success: true })
+     mount()
+-    await waitFor(() => expect(container.textContent).toContain('Fixture App'))
++    const target = await waitFor(() => button(/^撤销续期 Fixture App · 到期时间:/))
+     expect(container.textContent).not.toContain('登录时间')
+-    fireEvent.click(button('撤销续期'))
+-    await waitFor(() => expect(container.textContent).not.toContain('Fixture App'))
+-    expect(api).toHaveBeenLastCalledWith('/account/api/sessions/fixture-id', {
+-      method: 'DELETE', headers: { Authorization: 'Bearer fixture' },
+-    })
++    expect(container.querySelector('time')?.dateTime).toBe(new Date(session.expiresAt * 1000).toISOString())
++    fireEvent.click(target)
++    await waitFor(() => expect(document.activeElement).toBe(button('取消')))
++    const dialog = getByRole(container, 'dialog', { name: '撤销续期' })
++    expect(dialog.querySelector('p strong')?.textContent).toContain('Fixture App · 到期时间:')
++    expect(dialog.textContent).toContain('其他会话不受影响')
++    fireEvent(dialog, new Event('cancel', { cancelable: true }))
++    await waitFor(() => expect(document.activeElement).toBe(target))
++    expect(api).toHaveBeenCalledTimes(1)
++    expect(closed).not.toHaveBeenCalled()
++    fireEvent.click(target)
++    const confirm = await waitFor(() => button('撤销续期'))
++    fireEvent.click(confirm); fireEvent.click(confirm)
++    await waitFor(() => expect(range()).toContain('未找到可续期的应用会话'))
++    expect(api).toHaveBeenCalledTimes(2)
++    expect(api).toHaveBeenLastCalledWith('/account/api/sessions/' + session.sessionId, deletion)
++    expect(auth.clearSession).not.toHaveBeenCalled()
++    expect(revoked).not.toHaveBeenCalled()
++  })
++
++  it('formats only the current ten rows, resets list scroll and falls back when deleting the last page', async () => {
++    const sessions = Array.from({ length: 21 }, (_, i) => ({ ...session, sessionId: String(i).padStart(64, '0'), appName: `App ${i}` }))
++    api.mockResolvedValueOnce({ sessions }).mockResolvedValueOnce({ success: true })
++    // Intl exposes format as a getter returning a function bound to the formatter instance.
++    const formats = vi.spyOn(Intl.DateTimeFormat.prototype as { readonly format: unknown }, 'format', 'get')
++    mount()
++    await waitFor(() => expect(range()).toBe('1–10 / 21'))
++    const list = getByRole(container, 'list')
++    expect(list.querySelectorAll('time')).toHaveLength(10)
++    expect(formats).toHaveBeenCalledTimes(10)
++    expect(button('上一页').hasAttribute('disabled')).toBe(true)
++    list.scrollTop = 240
++    fireEvent.click(button('下一页'))
++    await waitFor(() => expect(range()).toBe('11–20 / 21'))
++    await waitFor(() => expect(list.scrollTop).toBe(0))
++    fireEvent.click(button('下一页'))
++    await waitFor(() => expect(range()).toBe('21–21 / 21'))
++    expect(list.querySelectorAll('time')).toHaveLength(1)
++    expect(button('下一页').hasAttribute('disabled')).toBe(true)
++    expect(api).toHaveBeenCalledTimes(1)
++    fireEvent.click(button(/^撤销续期 App 20 /))
++    const confirm = await waitFor(() => button('撤销续期'))
++    expect(formats).toHaveBeenCalledTimes(21)
++    expect(new Set(formats.mock.contexts).size).toBe(1)
++    list.scrollTop = 100
++    fireEvent.click(confirm)
++    await waitFor(() => expect(range()).toBe('11–20 / 20'))
++    await waitFor(() => expect(list.scrollTop).toBe(0))
++    expect(list.querySelectorAll('time')).toHaveLength(10)
++    expect(api).toHaveBeenLastCalledWith('/account/api/sessions/' + sessions[20].sessionId, deletion)
++    fireEvent.click(button('上一页'))
++    await waitFor(() => expect(range()).toBe('1–10 / 20'))
++    expect(api).toHaveBeenCalledTimes(2)
++  })
++
++  it.each([
++    { all: false, receipt: { success: false }, error: 'Could not confirm revocation' },
++    { all: true, receipt: { success: 'true' }, error: 'Could not confirm sign-out' },
++  ])('retains credentials and rows without replaying a negative receipt (all=$all)', async ({ all, receipt, error }) => {
++    api.mockResolvedValueOnce({ sessions: [session] }).mockResolvedValueOnce(receipt)
++    mount('en')
++    await waitFor(() => expect(range()).toBe('1–1 / 1'))
++    fireEvent.click(button(all ? 'Sign out all sessions' : /^Revoke renewal Fixture App/))
++    const confirm = await waitFor(() => button(all ? 'Confirm sign-out for all sessions' : 'Revoke renewal'))
++    fireEvent.click(confirm)
++    await waitFor(() => expect(getByRole(container, 'alert').textContent).toContain(error))
++    expect(confirm.hasAttribute('disabled')).toBe(true)
++    expect(queryByRole(container, 'button', { name: 'Retry' })).toBeNull()
++    fireEvent.click(confirm); fireEvent.click(button('Cancel'))
++    await waitFor(() => expect(button(/^Revoke renewal Fixture App/)).toBeTruthy())
++    expect(api).toHaveBeenCalledTimes(2)
++    expect(auth.clearSession).not.toHaveBeenCalled()
++    expect(revoked).not.toHaveBeenCalled()
++  })
++
++  it('aborts outstanding reads and writes on unmount and ignores a late sign-out acknowledgement', async () => {
++    let acknowledge!: (value: { success: boolean }) => void
++    api.mockImplementationOnce(() => new Promise<never>(() => {}))
++      .mockImplementationOnce(() => new Promise((resolve) => { acknowledge = resolve }) as ReturnType<typeof auth.request>)
++    mount('en')
++    await waitFor(() => expect(api).toHaveBeenCalledOnce())
++    fireEvent.click(button('Sign out all sessions'))
++    fireEvent.click(await waitFor(() => button('Confirm sign-out for all sessions')))
++    expect(api).toHaveBeenCalledTimes(2)
++    root.unmount()
++    await waitFor(() => expect(api.mock.calls.map(([, options]) => options?.signal?.aborted)).toEqual([true, true]))
++    acknowledge({ success: true })
++    await Promise.resolve()
+     expect(auth.clearSession).not.toHaveBeenCalled()
+     expect(revoked).not.toHaveBeenCalled()
+   })
+diff --git a/server/src/pages/account/SessionsDialog.tsx b/server/src/pages/account/SessionsDialog.tsx
+index 42523e36c1345520f98d19fd7228bd4f8cbd1f85..83a6fc35857d908c6318311c49e012d60a0141bd 100644
+--- a/server/src/pages/account/SessionsDialog.tsx
++++ b/server/src/pages/account/SessionsDialog.tsx
+@@ -1,5 +1,6 @@
+-import { useEffect, useRef, useState } from 'hono/jsx'
++import { useEffect, useMemo, useRef, useState } from 'hono/jsx'
+ import Dialog from './Dialog'
++import Icon from './Icons'
+ import * as auth from './auth'
+ import { PortalLocale, portalText } from './i18n'
+ 
+@@ -10,105 +11,150 @@ export interface ActiveSessionItem {
+   expiresAt: number;
+ }
+ 
++const endpoint = '/account/api/sessions'
++const pageSize = 10
++type Intent = 'all' | { sessionId: string; label: string }
++
+ export default function SessionsDialog({ accessToken, locale = 'zh', onClose, onRevokedCurrent }: {
+   accessToken: string;
+   locale?: PortalLocale;
+   onClose: () => void;
+   onRevokedCurrent: () => void;
+ }) {
+-  const t = portalText[locale].sessions
++  const { sessions: t, directory, retry, processing } = portalText[locale]
++  const headers = { Authorization: 'Bearer ' + accessToken }
+   const [sessions, setSessions] = useState<ActiveSessionItem[] | null>(null)
+-  const [busy, setBusy] = useState(false)
+   const [loadFailed, setLoadFailed] = useState(false)
+-  const [error, setError] = useState<'one' | 'all' | null>(null)
+-  const [confirmAll, setConfirmAll] = useState(false)
+-  const allButton = useRef<HTMLButtonElement>(null)
+-  const backButton = useRef<HTMLButtonElement>(null)
++  const [revision, refresh] = useState(0)
++  const [page, setPage] = useState(0)
++  const [intent, setIntent] = useState<Intent | null>(null)
++  const [write, setWrite] = useState<'busy' | 'failed' | null>(null)
++  const pending = useRef<AbortController | null>(null)
++  const list = useRef<HTMLUListElement>(null)
++  const opener = useRef<HTMLElement | null>(null)
++  const cancelButton = useRef<HTMLButtonElement>(null)
++  const closeButton = useRef<HTMLButtonElement>(null)
+ 
+   useEffect(() => {
+-    let stale = false
+     const controller = new AbortController()
+-    setSessions(null); setLoadFailed(false)
+-    void auth.request<{ sessions: ActiveSessionItem[] }>('/account/api/sessions', {
+-      headers: { Authorization: 'Bearer ' + accessToken },
+-      signal: controller.signal,
+-    })
+-      .then((res) => { if (!stale) setSessions(res.sessions) })
+-      .catch(() => { if (!stale) setLoadFailed(true) })
+-    return () => { stale = true; controller.abort() }
+-  }, [accessToken])
++    setSessions(null); setLoadFailed(false); setPage(0); setIntent(null); setWrite(null)
++    void auth.request<{ sessions: ActiveSessionItem[] }>(endpoint, { headers, signal: controller.signal })
++      .then((result) => {
++        if (controller.signal.aborted) return
++        if (!Array.isArray(result?.sessions) || result.sessions.some((item) =>
++          typeof item?.sessionId !== 'string' || !/^[0-9a-f]{64}$/.test(item.sessionId) ||
++          typeof item.clientId !== 'string' || !item.clientId || typeof item.appName !== 'string' ||
++          !Number.isSafeInteger(item.expiresAt) || item.expiresAt <= 0 || item.expiresAt > 8640000000000)) {
++          throw new Error('INVALID_APP_SESSIONS')
++        }
++        setSessions(result.sessions)
++      }).catch(() => { if (!controller.signal.aborted) setLoadFailed(true) })
++    return () => {
++      controller.abort(); pending.current?.abort(); pending.current = null
++    }
++  }, [accessToken, revision])
++
++  const total = sessions?.length ?? 0
++  const last = Math.max(0, Math.ceil(total / pageSize) - 1)
++  const current = Math.min(page, last)
++  const offset = current * pageSize
++  const end = Math.min(offset + pageSize, total)
++  const formatter = useMemo(() => new Intl.DateTimeFormat(locale === 'zh' ? 'zh-CN' : 'en-US', {
++    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
++  }), [locale])
++  const visible = useMemo(() => sessions?.slice(offset, end).map((item) => {
++    const date = new Date(item.expiresAt * 1000)
++    const name = item.appName || item.clientId
++    const expires = formatter.format(date)
++    return { sessionId: item.sessionId, name, expires, iso: date.toISOString(), label: `${name} · ${t.expiresAt}: ${expires}` }
++  }), [sessions, offset, end, formatter, t.expiresAt])
+ 
+   useEffect(() => {
+-    if (confirmAll) backButton.current?.focus()
+-  }, [confirmAll])
++    if (list.current) list.current.scrollTop = 0
++  }, [current])
++  useEffect(() => {
++    if (intent) cancelButton.current?.focus()
++    else if (opener.current) {
++      const target = opener.current.isConnected ? opener.current : list.current ?? closeButton.current
++      target?.focus(); opener.current = null
++    }
++  }, [intent])
+ 
+-  const formatTime = (epochSeconds: number) => {
+-    try {
+-      return new Date(epochSeconds * 1000).toLocaleString(locale === 'zh' ? 'zh-CN' : 'en-US', {
+-        month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+-      })
+-    } catch { return String(epochSeconds) }
++  const begin = (next: Intent, event: MouseEvent) => {
++    if (intent || pending.current) return
++    opener.current = event.currentTarget as HTMLElement
++    setIntent(next)
+   }
+-
+-  const revokeOne = async (sessionId: string) => {
+-    if (busy) return
+-    setBusy(true); setError(null)
+-    try {
+-      await auth.request(`/account/api/sessions/${encodeURIComponent(sessionId)}`, {
+-        method: 'DELETE',
+-        headers: { Authorization: 'Bearer ' + accessToken },
+-      })
+-      setSessions((prev) => prev ? prev.filter((item) => item.sessionId !== sessionId) : prev)
+-    } catch {
+-      setError('one')
+-    } finally {
+-      setBusy(false)
+-    }
++  const cancel = () => {
++    if (pending.current) return
++    setIntent(null); setWrite(null)
+   }
+-
+-  const revokeAll = async () => {
+-    if (busy) return
+-    setBusy(true); setError(null)
++  const confirm = async () => {
++    if (!intent || pending.current || write) return
++    const controller = new AbortController()
++    pending.current = controller
++    setWrite('busy')
+     try {
+-      await auth.request('/account/api/sessions', {
+-        method: 'DELETE',
+-        headers: { Authorization: 'Bearer ' + accessToken },
++      const url = intent === 'all' ? endpoint : `${endpoint}/${encodeURIComponent(intent.sessionId)}`
++      const result = await auth.request<{ success: boolean }>(url, {
++        method: 'DELETE', headers, signal: controller.signal,
+       })
+-      auth.clearSession()
+-      onRevokedCurrent()
++      if (result?.success !== true) throw new Error('SESSION_NOT_REVOKED')
+     } catch {
+-      setError('all')
+-      setBusy(false)
++      // An unacknowledged DELETE may have succeeded. Never retry it with the list read.
++      if (!controller.signal.aborted) { pending.current = null; setWrite('failed') }
++      return
++    }
++    if (controller.signal.aborted) return
++    if (intent === 'all') {
++      auth.clearSession(); onRevokedCurrent()
++      return
+     }
++    pending.current = null
++    setSessions((items) => items?.filter((item) => item.sessionId !== intent.sessionId) ?? null)
++    setIntent(null); setWrite(null)
+   }
+ 
+-  return <Dialog title={t.title} locale={locale} busy={busy} onClose={onClose}>
+-    {error && <p role='alert' class='error-inline'>{error === 'one' ? t.revokeOneError : t.revokeAllError}</p>}
+-    {confirmAll ? <p>{t.confirmAllDescription}</p> : <>
++  const busy = write === 'busy'
++  const title = intent === 'all' ? t.confirmAll : intent ? t.revokeOne : t.title
++  return <Dialog title={title} locale={locale} danger={!!intent} busy={busy} onClose={intent ? cancel : onClose}>
++    {intent && <>
++      {intent !== 'all' && <p><strong>{intent.label}</strong></p>}
++      <p class='muted'>{intent === 'all' ? t.confirmAllDescription : t.confirmOneDescription}</p>
++      {write === 'failed' && <p role='alert' class='error-inline'>{intent === 'all' ? t.revokeAllError : t.revokeOneError}</p>}
++      <div class='form-actions session-actions'>
++        <button ref={cancelButton} type='button' class='btn' disabled={busy} onClick={cancel}>{t.cancel}</button>
++        <button type='button' class='btn danger-solid' disabled={!!write} onClick={() => void confirm()}>{busy ? processing : title}</button>
++      </div>
++    </>}
++    <div hidden={!!intent}>
+       <p class='muted'>{t.listDescription}</p>
+-      {loadFailed ? <p role='alert' class='error-inline'>{t.loadError}</p> : !sessions ? <p role='status'>{t.loading}</p> : !sessions.length ? <p class='muted'>{t.empty}</p> : (
+-        <ul class='session-list'>
+-          {sessions.map((item) => (
++      {loadFailed ? <p role='alert' class='error-inline'>{t.loadError}</p> : !visible ? <p role='status'>{t.loading}</p> : !total ? <p role='status'>{t.empty}</p> : <>
++        <ul ref={list} class='session-list' tabIndex={0} aria-label={t.title}>
++          {visible.map((item) => (
+             <li key={item.sessionId} class='session-row'>
+               <div class='session-meta'>
+-                <strong>{item.appName || item.clientId}</strong>
+-                <span class='muted'>{t.expiresAt}: {formatTime(item.expiresAt)}</span>
++                <strong>{item.name}</strong>
++                <span class='muted'>{t.expiresAt}: <time dateTime={item.iso}>{item.expires}</time></span>
+               </div>
+-              <button type='button' class='btn danger' disabled={busy} onClick={() => { void revokeOne(item.sessionId) }}>{t.revokeOne}</button>
++              <button type='button' class='btn danger' aria-label={`${t.revokeOne} ${item.label}`}
++                onClick={(event) => begin(item, event)}>{t.revokeOne}</button>
+             </li>
+           ))}
+         </ul>
+-      )}
+-    </>}
+-    <div class='form-actions session-actions'>
+-      <button ref={allButton} type='button' class='btn danger' disabled={busy} onClick={() => {
+-        if (confirmAll) void revokeAll()
+-        else { setError(null); setConfirmAll(true) }
+-      }}>{confirmAll ? t.confirmAll : t.revokeAll}</button>
+-      <button ref={backButton} type='button' class='btn' disabled={busy} onClick={() => {
+-        if (!confirmAll) onClose()
+-        else { setError(null); setConfirmAll(false); allButton.current?.focus() }
+-      }}>{confirmAll ? t.cancel : t.close}</button>
++        <div class='directory-pages'>
++          <span role='status' aria-atomic='true'>{`${offset + 1}–${end} / ${total}`}</span>
++          {last > 0 && <>
++            <button type='button' class='btn' aria-label={directory.previous} disabled={!current} onClick={() => setPage(current - 1)}><Icon name='back' /></button>
++            <button type='button' class='btn' aria-label={directory.next} disabled={current === last} onClick={() => setPage(current + 1)}><Icon name='arrow' /></button>
++          </>}
++        </div>
++      </>}
++      <div class='form-actions session-actions'>
++        {loadFailed && <button type='button' class='btn' onClick={() => refresh((value) => value + 1)}>{retry}</button>}
++        <button type='button' class='btn danger' onClick={(event) => begin('all', event)}>{t.revokeAll}</button>
++        <button ref={closeButton} type='button' class='btn' onClick={onClose}>{t.close}</button>
++      </div>
+     </div>
+   </Dialog>
+ }
+diff --git a/server/src/pages/account/SocialAccounts.tsx b/server/src/pages/account/SocialAccounts.tsx
+index 7c388580ac3b990fe0885f233f57d3d846351412..d281d2139c03b9ca9c1314292b5bf25d57d9180c 100644
+--- a/server/src/pages/account/SocialAccounts.tsx
++++ b/server/src/pages/account/SocialAccounts.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useRef, useState } from 'hono/jsx'
++import { useEffect, useLayoutEffect, useRef, useState } from 'hono/jsx'
+ import { request, SocialProvider, SocialStatus } from './auth'
+ import Dialog from './Dialog'
+ import Icon from './Icons'
+@@ -11,7 +11,7 @@ export default function SocialAccounts({ accessToken, initialStatus, locale = 'z
+ }) {
+   const t = portalText[locale].social
+   const security = portalText[locale].security
+-  const [status, setStatus] = useState<SocialStatus | null>(null)
++  const [status, setStatus] = useState<SocialStatus | null>(initialStatus ?? null)
+   const [selected, setSelected] = useState<SocialProvider | null>(null)
+   const [password, setPassword] = useState('')
+   const [challenge, setChallenge] = useState<Challenge | null>(null)
+@@ -21,18 +21,18 @@ export default function SocialAccounts({ accessToken, initialStatus, locale = 'z
+   const [error, setError] = useState('')
+   const [attempt, setAttempt] = useState(0)
+   const headers = { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/json' }
+-  useEffect(() => {
+-    let stale = false
++  useLayoutEffect(() => {
++    if (attempt === 0 && initialStatus) {
++      setStatus(initialStatus); setBusy(false); setError('')
++      return
++    }
+     const controller = new AbortController()
+     setStatus(null); setBusy(true); setError('')
+-    const result = attempt === 0 && initialStatus
+-      ? Promise.resolve(initialStatus)
+-      : request<SocialStatus>('/account/api/social', { headers, signal: controller.signal })
+-    void result.then((value) => {
+-      if (!stale) setStatus(value)
+-    }).catch(() => { if (!stale) setError(t.loadError) })
+-      .finally(() => { if (!stale) setBusy(false) })
+-    return () => { stale = true; controller.abort() }
++    void request<SocialStatus>('/account/api/social', { headers, signal: controller.signal }).then((value) => {
++      if (!controller.signal.aborted) setStatus(value)
++    }).catch(() => { if (!controller.signal.aborted) setError(t.loadError) })
++      .finally(() => { if (!controller.signal.aborted) setBusy(false) })
++    return () => controller.abort()
+   }, [accessToken, attempt, initialStatus])
+   useEffect(() => { if (!busy) form.current?.querySelector('input')?.focus() }, [challenge, selected, busy])
+   const close = () => { setSelected(null); setPassword(''); setError(''); setChallenge(null) }
+diff --git a/server/src/pages/account/auth.test.ts b/server/src/pages/account/auth.test.ts
+index 3a6743572fb9448bf3e0ea94089e108081878ce9..8f32d2f5523fde337c23aa4ac5a74642b3f35229 100644
+--- a/server/src/pages/account/auth.test.ts
++++ b/server/src/pages/account/auth.test.ts
+@@ -128,6 +128,12 @@ describe('portal authorization boundaries', () => {
+     expect(fetchMock.mock.calls[0][1].headers).toEqual({ Authorization: 'Bearer access' })
+     expect(fetchMock.mock.calls[0][1].cache).toBe('no-store')
+   })
++  it.each([['#apps', '?include=apps'], ['#vault', '']])('requests only the visible section on a %s deep link', async (hash, include) => {
++    window.location.hash = hash
++    fetchMock.mockResolvedValue(Response.json({ authId: 'ordinary-user', emailVerified: true }))
++    await profile(config, 'access')
++    expect(fetchMock.mock.calls[0][0]).toBe(`${config.serverUri}/account/api/profile${include}`)
++  })
+   it('clears local state even if remote logout fails, without claiming remote success', async () => {
+     sessionStorage.setItem(refreshKey, JSON.stringify({ clientId: config.clientId, token: 'refresh' }))
+     fetchMock.mockRejectedValue(new Error('network'))
+diff --git a/server/src/pages/account/auth.ts b/server/src/pages/account/auth.ts
+index 69be514c567a101a95045664245ba01186b3a950..64a7dacfec28770deeca5f81e943bd11a0b545d9 100644
+--- a/server/src/pages/account/auth.ts
++++ b/server/src/pages/account/auth.ts
+@@ -1,3 +1,6 @@
++import { PortalError, request } from './request'
++export { PortalError, request }
++
+ export interface PortalConfig {
+   clientId: string;
+   serverUri: string;
+@@ -11,6 +14,14 @@ export interface SocialProvider {
+ }
+ export interface SocialStatus { canManage: boolean; otpRequired?: boolean; providers: SocialProvider[] }
+ 
++export interface PortalApp {
++  clientId: string;
++  name: string;
++  authorized: boolean;
++  homepageUrl?: string;
++  description?: string;
++}
++
+ export interface Profile {
+   keyExpiresAt?: number;
+   authId: string;
+@@ -26,6 +37,7 @@ export interface Profile {
+   canEdit?: boolean;
+   canUsePolicies?: boolean;
+   social?: SocialStatus;
++  apps?: PortalApp[] | null;
+ }
+ 
+ const transactionKey = 'naccount.portal.transaction'
+@@ -33,36 +45,6 @@ const refreshKey = 'naccount.portal.refresh'
+ const ssoHintKey = 'naccount.portal.sso_hint'
+ const transactionTtl = 10 * 60 * 1000
+ 
+-export class PortalError extends Error {
+-  constructor(public code: 'SESSION_EXPIRED' | 'NETWORK_ERROR' | 'REQUEST_FAILED' | 'INVALID_CALLBACK' | 'NOT_CONFIGURED',
+-    public status?: number) {
+-    super(code)
+-  }
+-}
+-
+-export async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
+-  const controller = new AbortController()
+-  const callerSignal = options.signal
+-  const abort = () => controller.abort()
+-  if (callerSignal?.aborted) abort()
+-  else callerSignal?.addEventListener('abort', abort, { once: true })
+-  const timer = setTimeout(() => controller.abort(), 15000)
+-  try {
+-    const response = await fetch(url, { ...options, signal: controller.signal, cache: 'no-store' })
+-    if (!response.ok) {
+-      // Do not expose upstream bodies: they can contain account or token data.
+-      throw new PortalError(response.status === 401 ? 'SESSION_EXPIRED' : response.status === 503 ? 'NOT_CONFIGURED' : 'REQUEST_FAILED', response.status)
+-    }
+-    return await response.json() as T
+-  } catch (error) {
+-    if (error instanceof PortalError) throw error
+-    throw new PortalError('NETWORK_ERROR')
+-  } finally {
+-    clearTimeout(timer)
+-    callerSignal?.removeEventListener('abort', abort)
+-  }
+-}
+-
+ const random = () => {
+   const bytes = crypto.getRandomValues(new Uint8Array(32))
+   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+@@ -198,9 +180,16 @@ export async function restore(config: PortalConfig, callback?: URL, active = ()
+   }
+ }
+ 
+-export const profile = (config: PortalConfig, accessToken: string) => request<Profile>(`${config.serverUri}/account/api/profile?include=social`, {
+-  headers: { Authorization: `Bearer ${accessToken}` },
+-})
++export const portalSection = (): 'apps' | 'vault' | 'profile' =>
++  window.location.hash === '#apps' ? 'apps' : window.location.hash === '#vault' ? 'vault' : 'profile'
++
++export const profile = (config: PortalConfig, accessToken: string) => {
++  const section = portalSection()
++  const include = section === 'profile' ? '?include=social' : section === 'apps' ? '?include=apps' : ''
++  return request<Profile>(`${config.serverUri}/account/api/profile${include}`, {
++    headers: { Authorization: `Bearer ${accessToken}` },
++  })
++}
+ 
+ export async function logout(config: PortalConfig, accessToken: string | null) {
+   const refresh = refreshFor(config)
+diff --git a/server/src/pages/account/i18n.ts b/server/src/pages/account/i18n.ts
+index a4b4bbd88dd98a9ac86be5f5c0723cff6aae3c97..6192ed7a159585d5572a3ce536221e3101f36947 100644
+--- a/server/src/pages/account/i18n.ts
++++ b/server/src/pages/account/i18n.ts
+@@ -44,6 +44,7 @@ export const portalText = {
+     entryDescription: '登录后管理资料、安全设置和应用授权。',
+     connections: '账号绑定',
+     protection: '账号安全',
++    authenticatorOn: '验证器已启用', authenticatorOff: '验证器未启用',
+     emailLabel: '登录邮箱',
+     phoneLabel: '联系手机',
+     verified: '已验证',
+@@ -128,7 +129,11 @@ export const portalText = {
+       INVALID_CALLBACK: '登录请求已失效或被取消，请重新登录。',
+       NOT_CONFIGURED: '个人中心尚未配置完成。',
+     },
++    directory: {
++      previous: '上一页', next: '下一页', noMatches: '没有匹配项', clear: '清除搜索',
++    },
+     apps: {
++      search: '搜索应用名称或描述', confirm: '撤销后，此应用将无法自动续期。再次使用时可能需要重新授权。',
+       sectionAria: '应用管理',
+       tabsAria: '应用分类',
+       tabAuthorized: '已授权应用',
+@@ -200,7 +205,8 @@ export const portalText = {
+       validUntil: '请在此时间前完成验证：',
+       qrError: '二维码加载失败，请手动输入密钥。',
+       passwordMismatch: '两次输入的新密码不一致。',
+-      passwordHelp: '至少 8 位，包含大小写英文字母、数字和符号，不能与当前密码相同。',
++      passwordHelp: '至少 8 个字符，包含大小写英文字母、数字和符号，不能与当前密码相同。',
++      codeFormat: '请输入 6 位数字验证码。',
+       samePassword: '新密码不能与当前密码相同。',
+       loading: '正在读取…',
+       unavailable: '当前配置不支持此操作。',
+@@ -230,11 +236,11 @@ export const portalText = {
+     sessions: {
+       title: '会话管理',
+       loading: '正在读取应用会话…',
+-      loadError: '无法读取应用会话，可关闭后重新打开。',
++      loadError: '无法读取应用会话，请重试。',
+       empty: '未找到可续期的应用会话。',
+       listDescription: '列表仅显示可续期的应用会话，不代表已登录的设备。撤销续期不会立即退出应用。',
+-      expiresAt: '到期时间',
+-      revokeOne: '撤销续期',
++      expiresAt: '到期时间', revokeOne: '撤销续期',
++      confirmOneDescription: '此会话将无法再续期。应用可能仍可使用当前令牌，直到令牌到期。其他会话不受影响。',
+       revokeOneError: '未能确认续期已撤销，请重新打开列表查看。',
+       revokeAll: '退出所有会话',
+       confirmAll: '确认退出所有会话',
+@@ -245,6 +251,7 @@ export const portalText = {
+       close: '关闭',
+     },
+     vault: {
++      search: '搜索名称、平台或账号提示', confirm: '将从云端托管中移除此账号，不会删除第三方平台上的账号。',
+       sectionAria: '第三方账户托管',
+       loading: '正在加载云端托管账户…',
+       loadError: '无法读取云端托管账户',
+@@ -268,6 +275,7 @@ export const portalText = {
+     entryDescription: 'Sign in to manage your profile, security and app access.',
+     connections: 'Linked accounts',
+     protection: 'Account security',
++    authenticatorOn: 'Authenticator on', authenticatorOff: 'Authenticator off',
+     emailLabel: 'Sign-in email',
+     phoneLabel: 'Contact phone',
+     verified: 'Verified',
+@@ -352,7 +360,11 @@ export const portalText = {
+       INVALID_CALLBACK: 'Sign-in request expired or was cancelled. Please sign in again.',
+       NOT_CONFIGURED: 'Account center is not yet configured.',
+     },
++    directory: {
++      previous: 'Previous page', next: 'Next page', noMatches: 'No matches', clear: 'Clear search',
++    },
+     apps: {
++      search: 'Search names or descriptions', confirm: 'This app will lose renewal access. You may need to authorize it again.',
+       sectionAria: 'Application management',
+       tabsAria: 'Application categories',
+       tabAuthorized: 'Authorized apps',
+@@ -425,6 +437,7 @@ export const portalText = {
+       qrError: 'Failed to render QR code. Please enter the secret key manually.',
+       passwordMismatch: 'New passwords do not match.',
+       passwordHelp: 'Use 8 or more characters with uppercase and lowercase letters, a number and a symbol. Choose a different password.',
++      codeFormat: 'Enter the six-digit verification code.',
+       samePassword: 'Choose a password different from your current one.',
+       loading: 'Loading…',
+       unavailable: 'This action is unavailable under current configuration.',
+@@ -454,11 +467,11 @@ export const portalText = {
+     sessions: {
+       title: 'Session management',
+       loading: 'Loading app sessions…',
+-      loadError: 'Unable to load app sessions. Close and reopen to retry.',
++      loadError: 'Unable to load app sessions. Please retry.',
+       empty: 'No renewable app sessions found.',
+       listDescription: 'This list shows renewable app sessions, not signed-in devices. Revoking renewal does not sign you out of an app immediately.',
+-      expiresAt: 'Expires',
+-      revokeOne: 'Revoke renewal',
++      expiresAt: 'Expires', revokeOne: 'Revoke renewal',
++      confirmOneDescription: 'This session will no longer renew. The app may still work until its current token expires. Other sessions are unaffected.',
+       revokeOneError: 'Could not confirm revocation. Reopen the list to check.',
+       revokeAll: 'Sign out all sessions',
+       confirmAll: 'Confirm sign-out for all sessions',
+@@ -469,6 +482,7 @@ export const portalText = {
+       close: 'Close',
+     },
+     vault: {
++      search: 'Search names, platforms or hints', confirm: 'This removes the account from the cloud vault, not from the third-party service.',
+       sectionAria: 'Hosted Accounts',
+       loading: 'Loading cloud hosted accounts…',
+       loadError: 'Unable to load cloud hosted accounts',
+diff --git a/server/src/pages/account/portal.css b/server/src/pages/account/portal.css
+index fa47bf965e3a4b6837e83e8713854b3dbd93f238..db14460a1b19ea371325e44823ef7da799d0e883 100644
+--- a/server/src/pages/account/portal.css
++++ b/server/src/pages/account/portal.css
+@@ -33,7 +33,7 @@ html:has(.naccount) { background: #06080d; color-scheme: dark; }
+ }
+ .naccount * { box-sizing: border-box; }
+ .naccount :where(button, a) { cursor: pointer; transition: background 150ms, color 150ms, border-color 150ms; }
+-.naccount :where(button, a, input, select, [tabindex]):focus-visible { outline: 2px solid var(--yellow); outline-offset: 2px; }
++.naccount :where(button, a, input, select, summary, [tabindex]):focus-visible { outline: 2px solid var(--yellow); outline-offset: 2px; }
+ .naccount button:disabled { cursor: not-allowed; }
+ .naccount .portal-icon {
+   width: 18px; height: 18px; flex-shrink: 0; fill: none; stroke: currentColor;
+@@ -98,6 +98,16 @@ html:has(.naccount) { background: #06080d; color-scheme: dark; }
+ .naccount .secret-value { display: block; padding: 12px; margin: 12px 0; background: var(--surface); user-select: all; overflow-wrap: anywhere; }
+ .naccount .key-row { padding: 12px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+ .naccount .key-row .form-actions { margin-top: 10px; }
++.naccount .key-activity summary {
++  display: flex; align-items: center; justify-content: space-between; min-height: 44px;
++  padding: 8px 4px 8px 0; cursor: pointer; font-weight: 600;
++}
++.naccount .key-activity summary::-webkit-details-marker { display: none; }
++.naccount .key-activity summary::after {
++  content: ''; width: 8px; height: 8px; border: solid var(--muted); border-width: 0 2px 2px 0; transform: rotate(45deg);
++}
++.naccount .key-activity[open] summary::after { transform: rotate(225deg); }
++.naccount .key-activity .session-list { margin-top: 0; }
+ .naccount .recovery-check { display: flex; align-items: center; gap: 10px; margin: 16px 0; }
+ .naccount .recovery-check input { width: 18px; height: 18px; accent-color: var(--yellow); }
+ .naccount .session-list {
+diff --git a/server/src/pages/account/request.ts b/server/src/pages/account/request.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca8e6f8e52415759efb96a4187065933887c9015
+--- /dev/null
++++ b/server/src/pages/account/request.ts
+@@ -0,0 +1,29 @@
++export class PortalError extends Error {
++  constructor(public code: 'SESSION_EXPIRED' | 'NETWORK_ERROR' | 'REQUEST_FAILED' | 'INVALID_CALLBACK' | 'NOT_CONFIGURED',
++    public status?: number) {
++    super(code)
++  }
++}
++
++export async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
++  const controller = new AbortController()
++  const callerSignal = options.signal
++  const abort = () => controller.abort()
++  if (callerSignal?.aborted) abort()
++  else callerSignal?.addEventListener('abort', abort, { once: true })
++  const timer = setTimeout(() => controller.abort(), 15000)
++  try {
++    const response = await fetch(url, { ...options, signal: controller.signal, cache: 'no-store' })
++    if (!response.ok) {
++      // Do not expose upstream bodies: they can contain account or token data.
++      throw new PortalError(response.status === 401 ? 'SESSION_EXPIRED' : response.status === 503 ? 'NOT_CONFIGURED' : 'REQUEST_FAILED', response.status)
++    }
++    return await response.json() as T
++  } catch (error) {
++    if (error instanceof PortalError) throw error
++    throw new PortalError('NETWORK_ERROR')
++  } finally {
++    clearTimeout(timer)
++    callerSignal?.removeEventListener('abort', abort)
++  }
++}
+diff --git a/server/src/pages/account/workspace.css b/server/src/pages/account/workspace.css
+index d55803464d460181c342540337ba7554ea25761d..db613c5dbc57bcf62c2a89d8bfd7e8d400e44b5f 100644
+--- a/server/src/pages/account/workspace.css
++++ b/server/src/pages/account/workspace.css
+@@ -73,6 +73,9 @@
+   gap: clamp(36px, 5vw, 72px); margin-top: 32px;
+ }
+ .naccount .settings-columns h2 { font-size: 17px; font-weight: 640; margin: 0 0 6px; }
++.naccount .protection-heading { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; flex-wrap: wrap; }
++.naccount .protection-heading span { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
++.naccount .protection-heading span::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+ .naccount :is(.binding-row, .binding-value, .action-row, .binding-value strong) {
+   display: flex; align-items: center; gap: 14px; min-width: 0;
+ }
+@@ -100,7 +103,11 @@
+ .naccount .account-footer svg { width: 16px; height: 16px; }
+ 
+ .naccount.guest .layout { display: flex; padding: 24px 12px; scrollbar-gutter: auto; }
+-.naccount.guest .page-content { width: min(440px, 100%); margin: auto; padding: 0; }
++.naccount.guest .page-content { width: min(440px, 100%); min-width: 0; margin: auto; padding: 0; }
++.naccount.key-session { grid-template-rows: minmax(0, 1fr); }
++.naccount .key-expiry, .naccount .entry-status { display: flex; align-items: center; gap: 8px; color: var(--muted); }
++.naccount .key-expiry svg, .naccount .entry-status svg { color: var(--link); }
++.naccount .entry-status { justify-content: center; }
+ .naccount .entry-card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+ .naccount .entry-card .identity-strip {
+   min-height: 114px; padding: 24px 40% 24px 28px; background-position: right -34px center;
+@@ -112,9 +119,27 @@
+ 
+ .naccount .tabs { display: flex; padding: 3px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); }
+ .naccount .tabs button { flex: 1; padding: 9px; color: var(--muted); border-radius: 4px; font-weight: 600; }
++.naccount .tabs button span { margin-left: 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
+ .naccount .tabs button:not([aria-selected=true]):hover { background: var(--hover); color: var(--text); }
+ .naccount .tabs button[aria-selected=true] { color: var(--ink); background: var(--white); box-shadow: inset 0 -3px var(--yellow); }
+-.naccount #app-panel { margin-top: 10px; }
++.naccount #app-panel { margin-top: 4px; }
++.naccount .directory-toolbar, .naccount .directory-pages, .naccount .directory-search { display: flex; align-items: center; gap: 8px; }
++.naccount .directory-toolbar {
++  position: sticky; top: 0; z-index: 1; padding: 12px 0; gap: 16px; justify-content: space-between;
++  background: var(--bg); border-bottom: 1px solid var(--line);
++}
++.naccount .directory-search {
++  flex: 1; max-width: 400px; min-width: 0; padding: 0 10px; border-radius: 6px;
++  border: 1px solid var(--control-line); background: var(--control); color: var(--muted);
++}
++.naccount .directory-search:focus-within { border-color: var(--yellow); color: var(--yellow); }
++.naccount .directory-search input { min-width: 0; width: 100%; height: 38px; color: var(--text); outline: none; }
++.naccount .directory-search input::placeholder { color: var(--muted); }
++.naccount .directory-pages { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
++.naccount .directory-pages span { margin-right: 4px; }
++.naccount .directory-pages .btn { min-width: 38px; min-height: 38px; padding: 0; }
++.naccount .portal-dialog .directory-pages { padding-top: 10px; border-top: 1px solid var(--line); }
++.naccount .portal-dialog .directory-pages span { margin-right: auto; }
+ .naccount .empty {
+   display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 16px; text-align: center;
+   min-height: min(42dvh, 360px); padding: 28px; color: var(--muted); background: var(--surface);
+@@ -123,12 +148,15 @@
+ .naccount .empty[role=alert] { color: var(--danger-text); }
+ .naccount .application-list li {
+   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center;
+-  gap: 14px; padding: 20px 4px; border-bottom: 1px solid var(--line);
++  gap: 14px; padding: 14px 8px; border-bottom: 1px solid var(--line);
+ }
++.naccount .application-list li:is(:hover, :focus-within) { background: var(--surface); }
+ .naccount .application-list li > svg, .naccount .app-actions a.btn { color: var(--link); }
+ .naccount .app-info { display: flex; flex-direction: column; gap: 3px; }
++.naccount .app-info > span:first-child { font-weight: 600; font-size: 15px; }
+ .naccount .app-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+ .naccount .app-actions span { order: -1; }
++.naccount .app-actions .btn { scroll-margin-top: 72px; }
+ 
+ @media (max-width: 1050px) {
+   .naccount .identity-strip { padding-right: 202px; background-size: 205px auto; }
+@@ -152,9 +180,10 @@
+   .naccount .identity-card .identity-strip { padding: 16px 20px; min-height: unset; gap: 18px; background-image: none; }
+   .naccount .card-avatar { width: 60px; height: 60px; }
+   .naccount .binding-row { min-height: 66px; padding-block: 10px; }
+-  .naccount .application-list li { grid-template-columns: auto minmax(0, 1fr); gap: 12px; }
++  .naccount .application-list li { grid-template-columns: auto minmax(0, 1fr); gap: 10px; padding-inline: 2px; }
+   .naccount .app-actions { grid-column: 1 / -1; justify-content: flex-end; gap: 8px; }
+   .naccount .app-actions span { margin-right: auto; }
++  .naccount .app-actions .btn { min-height: 38px; padding-inline: 11px; }
+   .naccount .account-footer { margin-top: 22px; }
+ }
+ @media (max-width: 520px) {
+@@ -168,6 +197,13 @@
+   .naccount .topnav svg { display: none; }
+   .naccount .page-content { padding: 16px 16px 28px; }
+   .naccount .layout { scrollbar-gutter: auto; }
++  .naccount .tabs button { padding-inline: 4px; font-size: 13px; }
++  .naccount .tabs button span { margin-left: 5px; }
++  .naccount .directory-toolbar { flex-direction: column; align-items: stretch; gap: 8px; padding-block: 10px; }
++  .naccount .directory-pages span { margin-right: auto; }
++  .naccount .directory-search { max-width: none; flex: none; }
++  .naccount .directory-search input { font-size: 16px; }
++  .naccount .app-actions .btn { scroll-margin-top: 112px; }
+   .naccount .identity-card .identity-strip { align-items: flex-start; gap: 14px; padding: 14px; }
+   .naccount .card-avatar { width: 48px; height: 48px; margin-top: 5px; }
+   .naccount .card-avatar > svg { width: 24px; height: 24px; }
+@@ -182,3 +218,7 @@
+   .naccount .entry-card p { margin: 20px; }
+   .naccount .entry-actions { padding: 0 20px 20px; }
+ }
++@media (max-height: 500px) {
++  .naccount .directory-toolbar { position: static; }
++  .naccount .app-actions .btn { scroll-margin-top: 0; }
++}
+diff --git a/server/src/pages/blocks/OtpSetup.test.tsx b/server/src/pages/blocks/OtpSetup.test.tsx
+index bd4353b1559c7171504a4548dcc7c5e0591d9c76..994ab9fa83baf1066e50da68738ad8e4848aba4c 100644
+--- a/server/src/pages/blocks/OtpSetup.test.tsx
++++ b/server/src/pages/blocks/OtpSetup.test.tsx
+@@ -1,24 +1,24 @@
+ import {
+-  getByText, getByLabelText, fireEvent, queryByText,
++  getByText, getByLabelText, getByRole, fireEvent, queryByText, waitFor,
+ } from '@testing-library/dom'
++import { useState } from 'hono/jsx'
+ import { render } from 'hono/jsx/dom'
+ import {
+   expect, describe, it, vi, beforeEach,
+ } from 'vitest'
+-import OtpSetup from './OtpSetup'
++import OtpSetup, { type OtpSetupProps } from './OtpSetup'
+ import { otpMfa } from 'pages/tools/locale'
+ 
+-// Create a dummy ref for the canvas element
+-const dummyRef = { current: null } as unknown as React.RefObject<HTMLCanvasElement>
++const toCanvas = vi.fn().mockResolvedValue(undefined)
++vi.mock('qrcode', () => ({ toCanvas }))
+ 
+ describe(
+   'OtpSetup Component',
+   () => {
+     const defaultProps = {
+-      locale: 'en' as any,
++      locale: 'en' as const,
+       otpSecret: 'dummy-secret',
+       otpUri: 'dummy-uri',
+-      qrCodeEl: dummyRef,
+       onChange: vi.fn(),
+       onVerifyMfa: vi.fn((event: Event) => event.preventDefault()),
+       submitError: null as string | null,
+@@ -27,7 +27,7 @@ describe(
+       isVerifyingMfa: false,
+     }
+ 
+-    const setup = (props = defaultProps) => {
++    const setup = (props: OtpSetupProps = defaultProps) => {
+       const container = document.createElement('div')
+       render(
+         <OtpSetup {...props} />,
+@@ -39,13 +39,14 @@ describe(
+ 
+     beforeEach(() => {
+       document.body.replaceChildren()
++      toCanvas.mockReset().mockResolvedValue(undefined)
+       defaultProps.onChange.mockReset()
+       defaultProps.onVerifyMfa.mockReset()
+     })
+ 
+     it(
+       'renders QR code and view title when otpUri is provided',
+-      () => {
++      async () => {
+         const container = setup()
+         const titleElement = getByText(
+           container,
+@@ -54,10 +55,60 @@ describe(
+         expect(titleElement).toBeDefined()
+ 
+         const canvasEl = container.querySelector('canvas')
+-        expect(canvasEl).toBeDefined()
++        expect(canvasEl).not.toBeNull()
++        expect(getByRole(container, 'status').textContent).toContain('Loading QR code')
++        await waitFor(() => expect(getByText(container, otpMfa.manual.en)).toBeTruthy())
++        expect(toCanvas).toHaveBeenCalledWith(canvasEl, defaultProps.otpUri, expect.any(Object))
++        expect(container.querySelector('[role="status"]')).toBeNull()
++        expect(container.innerHTML).not.toContain(defaultProps.otpSecret)
+       },
+     )
+ 
++    it.each([
++      { locale: 'en', error: 'Cannot display the QR code', show: 'Show setup key' },
++      { locale: 'zh', error: '无法显示二维码', show: '显示设置密钥' },
++      { locale: 'fr', error: 'Impossible d’afficher le code QR', show: 'Afficher la clé' },
++    ] as const)('keeps manual setup opt-in after a QR error ($locale)', async ({ locale, error, show }) => {
++      toCanvas.mockRejectedValueOnce(new Error('private render details'))
++      const container = setup({ ...defaultProps, locale })
++      await waitFor(() => expect(getByRole(container, 'alert').textContent).toContain(error))
++      expect(container.innerHTML).not.toContain('private render details')
++      expect(container.innerHTML).not.toContain(defaultProps.otpSecret)
++      expect(container.innerHTML).not.toContain(defaultProps.otpUri)
++      expect(container.querySelector('canvas')).toBeNull()
++      fireEvent.click(getByRole(container, 'button', { name: show }))
++      await waitFor(() => expect(getByText(container, defaultProps.otpSecret).getAttribute('href')).toBe(defaultProps.otpUri))
++      expect(defaultProps.onVerifyMfa).not.toHaveBeenCalled()
++      fireEvent.click(getByText(container, otpMfa.verify[locale]))
++      expect(defaultProps.onVerifyMfa).toHaveBeenCalledOnce()
++    })
++
++    it('isolates the canvas and manual disclosure when the enrollment changes', async () => {
++      let rejectPrevious!: (reason: Error) => void
++      toCanvas.mockImplementationOnce(() => new Promise((_, reject) => { rejectPrevious = reject }))
++      function Host() {
++        const [id, setId] = useState('first')
++        return <div>
++          <button onClick={() => setId('next')}>Replace</button>
++          <OtpSetup {...defaultProps} otpUri={'otpauth://totp/' + id} otpSecret={id + '-key'} />
++        </div>
++      }
++      const container = document.createElement('div')
++      document.body.appendChild(container)
++      render(<Host />, container)
++      await waitFor(() => expect(toCanvas).toHaveBeenCalledOnce())
++      const previous = container.querySelector('canvas')!
++      fireEvent.click(getByText(container, 'Show setup key'))
++      await waitFor(() => expect(container.textContent).toContain('first-key'))
++      fireEvent.click(getByText(container, 'Replace'))
++      await waitFor(() => expect(previous.isConnected).toBe(false))
++      rejectPrevious(new Error('obsolete render'))
++      await waitFor(() => expect(getByText(container, otpMfa.manual.en)).toBeTruthy())
++      expect(toCanvas).toHaveBeenLastCalledWith(container.querySelector('canvas'), 'otpauth://totp/next', expect.any(Object))
++      expect(container.querySelector('a, [role="alert"]')).toBeNull()
++      expect(container.innerHTML).not.toContain('next-key')
++    })
++
+     it(
+       'does not render QR code and view title when otpUri is empty',
+       () => {
+diff --git a/server/src/pages/blocks/OtpSetup.tsx b/server/src/pages/blocks/OtpSetup.tsx
+index 55710853181dfbff300630c9781c4121f526ffa6..7d770d8d05c32d6fd7672928066f4d71f104d56d 100644
+--- a/server/src/pages/blocks/OtpSetup.tsx
++++ b/server/src/pages/blocks/OtpSetup.tsx
+@@ -1,4 +1,4 @@
+-import { useState } from 'hono/jsx'
++import { useEffect, useRef, useState } from 'hono/jsx'
+ import {
+   CodeInput, ViewTitle, SubmitError, PrimaryButton,
+ } from 'pages/components'
+@@ -10,7 +10,6 @@ export interface OtpSetupProps {
+   locale: typeConfig.Locale;
+   otpSecret: string;
+   otpUri: string;
+-  qrCodeEl: React.RefObject<HTMLCanvasElement | null>;
+   onChange: (name: 'mfaCode', value: string[]) => void;
+   onVerifyMfa: (e: Event) => void;
+   submitError: string | null;
+@@ -23,11 +22,77 @@ export interface OtpSetupProps {
+   isVerifyingMfa: boolean;
+ }
+ 
++const qrSize = 224
++const qrText = {
++  en: {
++    loading: 'Loading QR code…', label: 'Authenticator QR code', show: 'Show setup key',
++    error: 'Cannot display the QR code. Enter the setup key manually in your authenticator app.',
++  },
++  fr: {
++    loading: 'Chargement du code QR…', label: 'Code QR de l’application d’authentification', show: 'Afficher la clé',
++    error: 'Impossible d’afficher le code QR. Saisissez la clé manuellement dans votre application d’authentification.',
++  },
++  zh: {
++    loading: '正在加载二维码…', label: '验证器二维码', show: '显示设置密钥',
++    error: '无法显示二维码，请在验证器应用中手动输入设置密钥。',
++  },
++}
++
++const SetupDetails = ({ locale, otpUri, otpSecret }: Pick<OtpSetupProps, 'locale' | 'otpUri' | 'otpSecret'>) => {
++  const [showKey, setShowKey] = useState(false)
++  const [qrState, setQrState] = useState<'loading' | 'ready' | 'failed'>('loading')
++  const qrCodeEl = useRef<HTMLCanvasElement>(null)
++  const text = qrText[locale]
++
++  useEffect(() => {
++    const canvas = qrCodeEl.current
++    if (!otpUri || !canvas?.isConnected) return
++    let active = true
++    const isCurrent = () => active && canvas.isConnected && qrCodeEl.current === canvas
++    void import('qrcode')
++      .then(async ({ toCanvas }) => {
++        if (!isCurrent()) return
++        await toCanvas(canvas, otpUri, { width: qrSize })
++        if (isCurrent()) setQrState('ready')
++      })
++      .catch(() => { if (isCurrent()) setQrState('failed') })
++    return () => { active = false }
++  }, [otpUri])
++
++  return (
++    <>
++      {qrState === 'failed' ? <SubmitError error={text.error} /> : <>
++        <ViewTitle title={otpMfa.setup[locale]} />
++        <div className='relative grid place-items-center max-w-full'>
++          {qrState === 'loading' && <p role='status' className='absolute text-gray-500'>{text.loading}</p>}
++          <canvas ref={qrCodeEl} width={qrSize} height={qrSize} aria-label={text.label} aria-busy={qrState === 'loading'} />
++        </div>
++      </>}
++      <section className='flex flex-col mb-6 items-center'>
++        {!showKey ? (
++          <button
++            type='button'
++            onClick={() => setShowKey(true)}
++            className='w-(--text-width) text-center underline text-blue-500'>
++            {qrState === 'ready' ? otpMfa.manual[locale] : text.show}
++          </button>
++        ) : (
++          <div className='flex flex-col gap-2 items-center w-(--text-width) text-center'>
++            <p>{otpMfa.yourKey[locale]}</p>
++            <a href={otpUri} className='underline text-center break-all text-blue-500'>
++              {otpSecret}
++            </a>
++          </div>
++        )}
++      </section>
++    </>
++  )
++}
++
+ const OtpSetup = ({
+   locale,
+   otpUri,
+   otpSecret,
+-  qrCodeEl,
+   onChange,
+   onVerifyMfa,
+   submitError,
+@@ -35,45 +100,10 @@ const OtpSetup = ({
+   errors,
+   isVerifyingMfa,
+ }: OtpSetupProps) => {
+-  const [showKey, setShowKey] = useState(false)
+-
+-  const handleShowKey = () => {
+-    setShowKey(true)
+-  }
+-
+   return (
+     <form className='flex flex-col items-center gap-4' onSubmit={onVerifyMfa}>
+-      {otpUri && (
+-        <>
+-          <ViewTitle
+-            title={otpMfa.setup[locale]}
+-          />
+-          <canvas ref={qrCodeEl} />
+-          <section className='flex flex-col mb-6 items-center'>
+-            {!showKey && (
+-              <button
+-                type='button'
+-                onClick={handleShowKey}
+-                className='w-(--text-width) text-center underline text-blue-500'>
+-                {otpMfa.manual[locale]}
+-              </button>
+-            )}
+-            {showKey && (
+-              <div className='flex flex-col gap-2 items-center w-(--text-width) text-center'>
+-                <p>
+-                  {otpMfa.yourKey[locale]}
+-                </p>
+-                <a
+-                  href={otpUri}
+-                  className='underline text-center break-all text-blue-500'
+-                >
+-                  {otpSecret}
+-                </a>
+-              </div>
+-            )}
+-          </section>
+-        </>
+-      )}
++      {/* A new enrollment must not inherit a previous canvas or a revealed setup key. */}
++      {otpUri && <SetupDetails key={otpUri} locale={locale} otpUri={otpUri} otpSecret={otpSecret} />}
+       <CodeInput
+         label={otpMfa.code[locale]}
+         required={true}
+diff --git a/server/src/pages/client.tsx b/server/src/pages/client.tsx
+index a30f211c80ef44430446a44885c637e5eb0463ee..f45c53c5f31cd8b1677e014263f746176f067666 100644
+--- a/server/src/pages/client.tsx
++++ b/server/src/pages/client.tsx
+@@ -1,12 +1,17 @@
+ import { render } from 'hono/jsx/dom'
++import type { PortalConfig } from './account/auth'
++import { PortalError, request } from './account/request'
+ import './client.css'
+ 
+ const root = document.getElementById('root')!
+ 
+ const bootstrap = async () => {
+   if (window.location.pathname === '/account') {
++    // Start the public config read alongside the portal chunk. Report even an early failure in the portal.
++    const initialConfig = request<PortalConfig>('/account/config')
++      .catch((error: unknown) => error instanceof PortalError ? error : new PortalError('REQUEST_FAILED'))
+     const { default: Account } = await import('./account/Account')
+-    render(<Account />, root)
++    render(<Account initialConfig={initialConfig} />, root)
+   } else {
+     const { default: Main } = await import('./Main')
+     render(<Main />, root)
+diff --git a/server/src/pages/tools/form.test.ts b/server/src/pages/tools/form.test.ts
+index a1f3753668ca4206ce0e330f4738b6a1be5786e4..a5723393fd3583d681662933443661f157a56954 100644
+--- a/server/src/pages/tools/form.test.ts
++++ b/server/src/pages/tools/form.test.ts
+@@ -1,6 +1,7 @@
+ import { describe, expect, it } from 'vitest'
+ import { isStrongPassword } from 'class-validator'
+ import { passwordField } from './form'
++import { meetsPasswordPolicy } from './passwordPolicy'
+ 
+ describe('hosted password policy', () => {
+   const schema = passwordField('en')
+@@ -11,12 +12,14 @@ describe('hosted password policy', () => {
+     for (const symbol of [...symbols, '£', '。', 'é', '🔒']) {
+       const password = 'TestFixture9' + symbol
+       expect(schema.isValidSync(password), JSON.stringify(symbol)).toBe(isStrongPassword(password))
++      expect(meetsPasswordPolicy(password), JSON.stringify(symbol)).toBe(isStrongPassword(password))
+     }
+   })
+ 
+   it('keeps the server length, case and digit requirements', () => {
+     for (const password of ['Aa1.', 'noUpperOrDigit.', 'lowercase1.', 'UPPERCASE1.', 'NoSymbol1', 'Abcdef1.']) {
+       expect(schema.isValidSync(password)).toBe(isStrongPassword(password))
++      expect(meetsPasswordPolicy(password)).toBe(isStrongPassword(password))
+     }
+   })
+ })
+diff --git a/server/src/pages/tools/form.ts b/server/src/pages/tools/form.ts
+index ce78a7f1bed1fa8f2b79bd723104834f31237a02..c73686496906ca24cee71f3c531c3d88c67eda98 100644
+--- a/server/src/pages/tools/form.ts
++++ b/server/src/pages/tools/form.ts
+@@ -5,6 +5,7 @@ import {
+ } from 'yup'
+ import { typeConfig } from 'configs'
+ import { validateError } from 'pages/tools/locale'
++import { minPasswordLength, passwordPatterns } from './passwordPolicy'
+ 
+ export const emailField = (locale: typeConfig.Locale) => {
+   return string()
+@@ -17,29 +18,11 @@ export const requiredField = (locale: typeConfig.Locale) => {
+ }
+ 
+ export const passwordField = (locale: typeConfig.Locale) => {
+-  return string()
+-    .required(validateError.passwordIsRequired[locale])
+-    .matches(
+-      /[A-Z]/,
+-      validateError.passwordFormat[locale],
+-    )
+-    .matches(
+-      /[a-z]/,
+-      validateError.passwordFormat[locale],
+-    )
+-    .matches(
+-      /[0-9]/,
+-      validateError.passwordFormat[locale],
+-    )
+-    .matches(
+-      // Same symbol set as the server's @IsStrongPassword(); see form.test.ts.
+-      /[-#!$@£%^&*()_+|~=`{}[\]:";'<>?,.\/\\ ]/,
+-      validateError.passwordFormat[locale],
+-    )
+-    .min(
+-      8,
+-      validateError.passwordFormat[locale],
+-    )
++  const message = validateError.passwordFormat[locale]
++  return passwordPatterns.reduce(
++    (field, pattern) => field.matches(pattern, message),
++    string().required(validateError.passwordIsRequired[locale]),
++  ).min(minPasswordLength, message)
+ }
+ 
+ export const confirmPasswordField = (locale: typeConfig.Locale) => {
+diff --git a/server/src/pages/tools/param.ts b/server/src/pages/tools/param.ts
+index 8bd0b5dc3809d68ad2558eff8ad588e334bf24bb..dcb6c85988a7bf749f1c8feaf0e785c26c7b31c8 100644
+--- a/server/src/pages/tools/param.ts
++++ b/server/src/pages/tools/param.ts
+@@ -1,6 +1,6 @@
+ import { parse } from 'qs'
+ import { localeConfig, typeConfig } from 'configs'
+-import { Policy } from 'dtos/oauth'
++import { Policy } from 'configs/policy'
+ import { AuthRuntime, getActiveAuthRuntime } from './authRuntime'
+ 
+ const FORBIDDEN_REDIRECT_SCHEMES = new Set([
+diff --git a/server/src/pages/tools/passwordPolicy.ts b/server/src/pages/tools/passwordPolicy.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a8a891a1a788ed2f5c75c208926dbaea0f499dd
+--- /dev/null
++++ b/server/src/pages/tools/passwordPolicy.ts
+@@ -0,0 +1,6 @@
++// Keep both clients aligned with the server's @IsStrongPassword(); see form.test.ts.
++export const minPasswordLength = 8
++export const passwordPatterns = [/[A-Z]/, /[a-z]/, /[0-9]/, /[-#!$@£%^&*()_+|~=`{}[\]:";'<>?,.\/\\ ]/]
++
++export const meetsPasswordPolicy = (value: unknown) => typeof value === 'string' &&
++  value.length >= minPasswordLength && passwordPatterns.every((pattern) => pattern.test(value))
+diff --git a/server/src/pages/views/OtpSetup.test.tsx b/server/src/pages/views/OtpSetup.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f3e1e7d2013550e436e75ff13daea9e0795dd98
+--- /dev/null
++++ b/server/src/pages/views/OtpSetup.test.tsx
+@@ -0,0 +1,55 @@
++import { fireEvent, getByText, waitFor } from '@testing-library/dom'
++import { useState } from 'hono/jsx'
++import { render } from 'hono/jsx/dom'
++import { afterEach, expect, it, vi } from 'vitest'
++import OtpSetup from './OtpSetup'
++import { otpMfa } from 'pages/tools/locale'
++
++const loadQr = vi.fn()
++const toCanvas = vi.fn().mockResolvedValue(undefined)
++let finishImport!: () => void
++vi.mock('qrcode', async () => {
++  loadQr()
++  await new Promise<void>((resolve) => { finishImport = resolve })
++  return { toCanvas }
++})
++
++afterEach(() => {
++  document.body.replaceChildren()
++  vi.unstubAllGlobals()
++})
++
++it('loads QR code only for a mounted enrollment and skips a view closed during import', async () => {
++  const response = (id: string) => new Response(JSON.stringify({ otpUri: 'otpauth://totp/' + id, otpSecret: id + '-key' }))
++  let finishSetup!: (value: Response) => void
++  vi.stubGlobal('fetch', vi.fn()
++    .mockReturnValueOnce(new Promise<Response>((resolve) => { finishSetup = resolve }))
++    .mockResolvedValueOnce(response('second')))
++  const onSwitchView = vi.fn()
++  function Host() {
++    const [open, setOpen] = useState(true)
++    return <div>
++      <button onClick={() => setOpen(!open)}>Toggle</button>
++      {open && <OtpSetup locale='en' onSwitchView={onSwitchView} />}
++    </div>
++  }
++  const container = document.createElement('div')
++  document.body.appendChild(container)
++  render(<Host />, container)
++  await waitFor(() => expect(fetch).toHaveBeenCalledOnce())
++  expect(container.querySelector('canvas')).toBeNull()
++  expect(loadQr).not.toHaveBeenCalled()
++
++  finishSetup(response('first'))
++  await waitFor(() => expect(loadQr).toHaveBeenCalledOnce())
++  const firstCanvas = container.querySelector('canvas')!
++  expect(firstCanvas.isConnected).toBe(true)
++  fireEvent.click(getByText(container, 'Toggle'))
++  await waitFor(() => expect(firstCanvas.isConnected).toBe(false))
++  finishImport()
++  fireEvent.click(getByText(container, 'Toggle'))
++  await waitFor(() => expect(getByText(container, otpMfa.manual.en)).toBeTruthy())
++  expect(toCanvas).toHaveBeenCalledOnce()
++  expect(toCanvas).toHaveBeenCalledWith(container.querySelector('canvas'), 'otpauth://totp/second', expect.any(Object))
++  expect(onSwitchView).not.toHaveBeenCalled()
++})
+diff --git a/server/src/pages/views/OtpSetup.tsx b/server/src/pages/views/OtpSetup.tsx
+index d4730988b1a5de04492289531b4352fa746d41ef..b3d83f6ccd3d8d1d3fcb008c82e883693f2fd45f 100644
+--- a/server/src/pages/views/OtpSetup.tsx
++++ b/server/src/pages/views/OtpSetup.tsx
+@@ -1,7 +1,4 @@
+-import {
+-  useEffect, useRef,
+-} from 'hono/jsx'
+-import { toCanvas } from 'qrcode'
++import { useEffect } from 'hono/jsx'
+ import {
+   useSubmitError, View, useOtpMfaForm,
+ } from 'pages/hooks'
+@@ -39,8 +36,6 @@ const OtpSetup = ({
+     onSwitchView,
+   })
+ 
+-  const qrCodeEl = useRef<HTMLCanvasElement | null>(null)
+-
+   useEffect(
+     () => {
+       getOtpSetupInfo()
+@@ -48,24 +43,11 @@ const OtpSetup = ({
+     [getOtpSetupInfo],
+   )
+ 
+-  useEffect(
+-    () => {
+-      if (qrCodeEl && qrCodeEl.current && otpUri) {
+-        toCanvas(
+-          qrCodeEl.current,
+-          otpUri,
+-        )
+-      }
+-    },
+-    [otpUri, qrCodeEl],
+-  )
+-
+   return (
+     <OtpSetupBlock
+       locale={locale}
+       otpUri={otpUri}
+       otpSecret={otpSecret}
+-      qrCodeEl={qrCodeEl}
+       onChange={handleChange}
+       onVerifyMfa={handleVerifyMfa}
+       submitError={submitError}
+diff --git a/server/src/services/accountProfile.ts b/server/src/services/accountProfile.ts
+index 2d9f39dafb156c936d22aaa9ebc1e82d4c041f1b..cb2f970934d4ce902281c54752819f7ada32b672 100644
+--- a/server/src/services/accountProfile.ts
++++ b/server/src/services/accountProfile.ts
+@@ -58,22 +58,22 @@ const buildProfileDto = (
+ export const profile = async (c: Context<typeConfig.Context>) => {
+   const verified = c.get('verified_access_user')
+   if (verified?.token.tokenType === 'api_key' && verified.token.azp === c.env.NACCOUNT_PORTAL_CLIENT_ID) {
+-    const card = await readCard(c.env.DB, verified.user.id)
++    const card = await c.env.DB.prepare('SELECT nickname, signature FROM naccount_profile WHERE userId=$1')
++      .bind(verified.user.id).first<Pick<Card, 'nickname' | 'signature'>>()
+     return c.json({ authId: verified.user.authId, nickname: card?.nickname, signature: card?.signature,
+       email: null, emailVerified: false, canEdit: false, canUsePolicies: false, keyExpiresAt: verified.token.exp * 1000 })
+   }
+   const { user, app } = await actorWithApp(c)
+-  // The first portal render can include social status without a second bearer/portal lookup.
+-  // Both reads use this request's validated actor; subsequent requests still validate afresh.
+-  const includeSocial = c.req.method === 'GET' && c.req.query('include') === 'social'
+-  const [card, social] = await Promise.all([
++  // Only the requested section shares this request's validated actor, never a later request.
++  const include = c.req.method === 'GET' ? c.req.query('include') : undefined
++  const [card, social, catalogue] = await Promise.all([
+     readCard(c.env.DB, user.id),
+-    // Optional decoration must not turn a social-query failure into a failed login.
+-    // Omission lets the existing social surface retry/show its own truthful error.
+-    includeSocial ? readStatus(c, user, app).catch(() => undefined) : undefined,
++    include === 'social' ? readStatus(c, user, app).catch(() => undefined) : undefined,
++    // A failed catalogue is not an empty list or a failed login. Offer a manual retry.
++    include === 'apps' ? readApps(c, user.id).catch(() => null) : undefined,
+   ])
+   // Keep the portal DTO explicit: never serialize the user model (password, OTP secret, recovery hash).
+-  return c.json(buildProfileDto(c, user, card, social))
++  return c.json({ ...buildProfileDto(c, user, card, social), ...(catalogue !== undefined ? { apps: catalogue } : {}) })
+ }
+ 
+ export const update = async (c: Context<typeConfig.Context>) => {
+@@ -113,8 +113,7 @@ export const updateAvatar = async (c: Context<typeConfig.Context>) => {
+   return c.json(buildProfileDto(c, user, card))
+ }
+ 
+-export const apps = async (c: Context<typeConfig.Context>) => {
+-  const user = await actor(c)
++async function readApps(c: Context<typeConfig.Context>, userId: number) {
+   // Own consent is private to this user. Additional discovery is opt-in via DB metadata or env list.
+   const catalogue = c.env.NACCOUNT_PUBLIC_APP_IDS
+   const publicIds = Array.isArray(catalogue) ? catalogue.slice(0, 100).filter((id): id is string => typeof id === 'string') : []
+@@ -126,17 +125,20 @@ export const apps = async (c: Context<typeConfig.Context>) => {
+     WHERE a.deletedAt IS NULL AND a.isActive<>0 AND a.type=$3 AND a.clientId<>$4
+       AND (consent.id IS NOT NULL OR catalogue.key IS NOT NULL OR a.isPublic<>0)
+     GROUP BY a.id ORDER BY consentId IS NULL, consentId, MIN(catalogue.key) IS NULL, MIN(catalogue.key), a.id
+-  `).bind(user.id, JSON.stringify(publicIds), ClientType.SPA, c.env.NACCOUNT_PORTAL_CLIENT_ID!)
++  `).bind(userId, JSON.stringify(publicIds), ClientType.SPA, c.env.NACCOUNT_PORTAL_CLIENT_ID!)
+     .all<{ clientId: string; name: string; homepageUrl?: string; description?: string; consentId: number | null }>()
+-  return c.json({
+-    apps: results.map(({ clientId, name, homepageUrl, description, consentId }) => ({
+-      clientId,
+-      name,
+-      authorized: consentId !== null,
+-      ...(homepageUrl ? { homepageUrl } : {}),
+-      ...(description ? { description } : {}),
+-    })),
+-  })
++  return results.map(({ clientId, name, homepageUrl, description, consentId }) => ({
++    clientId,
++    name,
++    authorized: consentId !== null,
++    ...(homepageUrl ? { homepageUrl } : {}),
++    ...(description ? { description } : {}),
++  }))
++}
++
++export const apps = async (c: Context<typeConfig.Context>) => {
++  const user = await actor(c)
++  return c.json({ apps: await readApps(c, user.id) })
+ }
+ 
+ export const revokeConsent = async (c: Context<typeConfig.Context>) => {
+@@ -163,24 +165,28 @@ export const revokeConsent = async (c: Context<typeConfig.Context>) => {
+ }
+ 
+ export const sessions = async (c: Context<typeConfig.Context>) => {
+-  const user = await actor(c)
++  const { user, app } = await actorWithApp(c)
+   const now = timeUtil.getCurrentTimestamp()
+   const ttl = Number(c.env.SPA_REFRESH_TOKEN_EXPIRES_IN || 604800)
+   const rawSessions = await kvService.listActiveSessionsByUser(c.env.KV, user.id)
+   const renewalCandidates = rawSessions.filter((item) => (
+-    !!item.clientId &&
++    typeof item.clientId === 'string' && item.clientId.length > 0 &&
+     typeof item.expiredAt === 'number' &&
+     item.expiredAt > now &&
+     (item.securityVersion ?? 0) === (user.securityVersion ?? 0)
+   ))
+   const tracked = await browserSession.activeIds(c, user, renewalCandidates.map((item) => item.browserSessionId))
+   const valid = renewalCandidates.filter((item) => item.browserSessionId === undefined || tracked.has(item.browserSessionId))
+-  const clientIds = [...new Set(valid.map((item) => item.clientId!))]
+-  const appNames = new Map<string, string>()
+-  await Promise.all(clientIds.map(async (id) => {
+-    const found = await appModel.getByClientId(c.env.DB, id)
+-    if (found) appNames.set(id, found.name)
+-  }))
++  // Reuse only this request's validated portal. Resolve other names after browser filtering.
++  const appNames = new Map([[app.clientId, app.name]])
++  const clientIds = new Set(valid.map((item) => item.clientId!))
++  clientIds.delete(app.clientId)
++  if (clientIds.size) {
++    const { results } = await c.env.DB.prepare(`SELECT clientId, name FROM app
++      WHERE deletedAt IS NULL AND clientId IN (SELECT value FROM json_each(?))`)
++      .bind(JSON.stringify([...clientIds])).all<Pick<appModel.Record, 'clientId' | 'name'>>()
++    for (const row of results) appNames.set(row.clientId, row.name)
++  }
+   return c.json({
+     sessions: valid
+       .map((item) => ({

@@ -1,0 +1,612 @@
+From ce610124b82578f65c682a26af05f58c55e47dbb Mon Sep 17 00:00:00 2001
+From: aiaimimi0920 <153103332+aiaimimi0920@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:46:44 +0800
+Subject: [PATCH] feat(account): diagnose Orch eligibility and add one verified
+ login grant to an existing key
+
+NAccount-Patch-Topic: user-portal
+---
+ .../0060_naccount_login_grant_audit.sql       |  11 ++
+ .../normal/api-key-migration.test.ts          |  31 ++++
+ server/src/__tests__/normal/api-key.test.ts   | 148 ++++++++++++++++++
+ .../src/pages/account/ApiKeysDialog.test.tsx  |  27 ++++
+ server/src/pages/account/ApiKeysDialog.tsx    |  62 ++++++--
+ server/src/services/apiKeyManagement.ts       |  46 +++++-
+ server/src/services/apiKeyPolicy.ts           |  32 +++-
+ 7 files changed, 334 insertions(+), 23 deletions(-)
+ create mode 100644 server/migrations/sqlite/0060_naccount_login_grant_audit.sql
+ create mode 100644 server/src/__tests__/normal/api-key-migration.test.ts
+
+diff --git a/server/migrations/sqlite/0060_naccount_login_grant_audit.sql b/server/migrations/sqlite/0060_naccount_login_grant_audit.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f53e3ce1aa7d69c6bfbb7e12323f5f7ee740e20
+--- /dev/null
++++ b/server/migrations/sqlite/0060_naccount_login_grant_audit.sql
+@@ -0,0 +1,11 @@
++-- Replace the generation audit rule without touching existing keys or events.
++DROP TRIGGER naccount_key_changed;
++CREATE TRIGGER naccount_key_changed AFTER UPDATE OF generation ON naccount_api_key BEGIN
++  INSERT INTO naccount_api_key_event(userId,keyId,action,clientId) VALUES(NEW.userId,NEW.id,
++    CASE WHEN NEW.status<>'active' THEN NEW.status
++         WHEN NEW.secretHash<>OLD.secretHash THEN 'rotated'
++         WHEN json_array_length(NEW.grants)>json_array_length(OLD.grants) THEN 'login_added'
++         ELSE 'enabled' END,
++    CASE WHEN json_array_length(NEW.grants)>json_array_length(OLD.grants)
++         THEN json_extract(NEW.grants,'$[#-1].clientId') END);
++END;
+diff --git a/server/src/__tests__/normal/api-key-migration.test.ts b/server/src/__tests__/normal/api-key-migration.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a94a6ce1f35d90e88a7d3fcd2c440cb40bedae3
+--- /dev/null
++++ b/server/src/__tests__/normal/api-key-migration.test.ts
+@@ -0,0 +1,31 @@
++import { readdirSync, readFileSync } from 'node:fs'
++import { resolve } from 'node:path'
++import Sqlite from 'better-sqlite3'
++import { expect, it } from 'vitest'
++
++it('upgrades an existing key directory without modifying keys or rewriting its audit history', () => {
++  const db = new Sqlite(':memory:')
++  const dir = resolve(__dirname, '../../../migrations/sqlite')
++  const apply = (file: string) => db.exec(readFileSync(resolve(dir, file), 'utf8'))
++  try {
++    for (const file of readdirSync(dir).sort()) if (file < '0060' && file.endsWith('.sql')) apply(file)
++    db.exec(`INSERT INTO user(authId,email,otpSecret) VALUES('owner','owner@example.test','');
++      INSERT INTO naccount_api_key(id,userId,securityVersion,name,kind,grants,secretHash,suffix,createdAt)
++      VALUES('key',1,0,'laptop','login','[{"clientId":"mail"}]','fixture','test',1);
++      UPDATE naccount_api_key SET generation=generation+1,secretHash='fixture2';`)
++    const read = () => [db.prepare('SELECT * FROM naccount_api_key').all(),
++      db.prepare('SELECT * FROM naccount_api_key_event ORDER BY id').all()]
++    const before = read()
++    apply('0060_naccount_login_grant_audit.sql')
++    expect(read()).toEqual(before)
++    db.exec(`UPDATE naccount_api_key SET generation=generation+1,grants=json_insert(grants,'$[#]',json_object('clientId','orch'));
++      UPDATE naccount_api_key SET generation=generation+1,status='disabled';
++      UPDATE naccount_api_key SET generation=generation+1,status='active';
++      UPDATE naccount_api_key SET generation=generation+1,secretHash='fixture3';
++      UPDATE naccount_api_key SET generation=generation+1,status='revoked',secretHash=NULL;`)
++    expect(db.prepare('SELECT action,clientId FROM naccount_api_key_event ORDER BY id').raw().all()).toEqual([
++      ['created', null], ['rotated', null], ['login_added', 'orch'], ['disabled', null],
++      ['enabled', null], ['rotated', null], ['revoked', null],
++    ])
++  } finally { db.close() }
++})
+diff --git a/server/src/__tests__/normal/api-key.test.ts b/server/src/__tests__/normal/api-key.test.ts
+index aff404c6183c67e3c08338ff6203f60a4f11cfb0..c4885a6b08e4bf6c6820cc0001258b9dd94603a5 100644
+--- a/server/src/__tests__/normal/api-key.test.ts
++++ b/server/src/__tests__/normal/api-key.test.ts
+@@ -1,4 +1,6 @@
+ import { generateKeyPairSync } from 'node:crypto'
++import { createRequire } from 'node:module'
++import { resolve } from 'node:path'
+ import { Context } from 'hono'
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+ import { migrate, mock } from 'tests/mock'
+@@ -15,6 +17,12 @@ const rsa = generateKeyPairSync('rsa', {
+ const issuer = 'https://auth.example.test'
+ const portal = 'naccount-user-portal'
+ const mail = 'easyemail-web'
++const orch = 'orchestrator-hub-spa'
++const callback = 'https://orch.yamiyu.com/auth/callback'
++const bindOrch = async () => {
++  db.prepare(`INSERT INTO user_app_consent(userId,appId,scopes) SELECT 1,id,'["openid","profile"]' FROM app WHERE clientId=?`).run(orch)
++  await recordUserAppLogin(env.DB, 1, orch, 0, 'openid profile offline_access')
++}
+ const redirect = 'https://mail.aiaimimi.com/callback'
+ const password = 'Local-Fixture-729!'
+ const hash = cryptoUtil.bcryptText(password)
+@@ -75,6 +83,146 @@ beforeEach(async () => {
+ afterEach(() => { db.close(); vi.restoreAllMocks(); vi.unstubAllEnvs() })
+ 
+ describe('Scoped personal keys', () => {
++  it.runIf(process.env.ORCH_CHECKOUT)('redeems the key through the local Orch browser callback and bounds its session', async () => {
++    // Use the actual peer checkout, in-memory grant storage and no network or real credentials.
++    const file = resolve(process.env.ORCH_CHECKOUT!, 'apps/orch-cf-worker/account/session.mjs')
++    const { authRoute, BrowserGrant } = createRequire(import.meta.url)(file)
++    const stores = new Map<string, Map<string, unknown>>()
++    const origin = new URL(callback).origin
++    const cfg = { origin, redirect: callback, issuer, client: orch, local: false }
++    const hub = { ORCH_MASTER_SECRET: 'local-only-test-secret', ACCOUNT_HUB: { idFromName: (name: string) => name },
++      BROWSER_GRANT: { idFromName: (name: string) => name, get(name: string) {
++        const rows = stores.get(name) ?? new Map<string, unknown>()
++        stores.set(name, rows)
++        const storage = { get: rows.get.bind(rows), put: rows.set.bind(rows), delete: rows.delete.bind(rows), setAlarm: () => {},
++          transaction: (fn: (s: unknown) => unknown) => fn(storage) }
++        const grant = new BrowserGrant({ storage }, {})
++        return { fetch: (url: string, init: RequestInit) => grant.fetch(new Request(url, init)) }
++      } } }
++    const route = (url: string, init: RequestInit) => authRoute(new Request(new URL(url, origin), init), hub, cfg)
++    const { id, apiKey } = await issue()
++    await bindOrch()
++    await ok(request(keys, { action: 'addLogin', id, generation: 1, clientId: orch, password }, owner))
++    const flow = await route('/auth/login', { method: 'POST', headers: { Origin: origin } })
++    const params = new URL(flow.headers.get('location')).searchParams
++    const { code, state } = await ok(authorize(apiKey, { clientId: params.get('client_id'), redirectUri: params.get('redirect_uri'),
++      scope: params.get('scope'), codeChallengeMethod: params.get('code_challenge_method'),
++      codeChallenge: params.get('code_challenge'), state: params.get('state') }))
++    const calls: string[] = []
++    vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
++      const target = new URL(url)
++      if (target.origin !== issuer || !['/oauth2/v1/token', '/oauth2/v1/userinfo'].includes(target.pathname)) throw Error('unexpected fetch')
++      calls.push(target.pathname)
++      return app.request(target.pathname, init, env)
++    })
++    try {
++      const finish = () => route(callback + '?' + new URLSearchParams({ code, state }), {
++        headers: { Cookie: flow.headers.get('set-cookie').split(';')[0] },
++      })
++      const result = await finish()
++      expect(result.headers.get('location')).toBe('/#inbox')
++      expect(calls).toEqual(['/oauth2/v1/token', '/oauth2/v1/userinfo'])
++      const session = result.headers.getSetCookie().find((c: string) => c.startsWith('__Host-orch_session='))
++      const age = Number(/Max-Age=(\d+)/.exec(session)?.[1])
++      expect(age).toBeGreaterThan(0); expect(age).toBeLessThanOrEqual(300)
++      const current = await ok(route('/auth/session', { headers: { Cookie: session.split(';')[0] } }))
++      expect(current.session.workspace).toBe(await digest(JSON.stringify([issuer, 'owner'])))
++      expect((await finish()).headers.get('location')).toBe('/?login=failed')
++      expect(calls).toHaveLength(2)
++    } finally { vi.unstubAllGlobals() }
++  })
++  it('diagnoses Orch only in the owner portal and adds it to an existing snapshot without rotating the key', async () => {
++    const { id, apiKey } = await issue()
++    const directory = () => ok(request(keys, undefined, owner))
++    const add = { action: 'addLogin', clientId: orch, generation: 1, id, password }
++    const signIn = () => authorize(apiKey, { clientId: orch, redirectUri: callback })
++    expect((await directory()).orchLogin.status).toBe('binding_required')
++    expect((await request(keys, add, owner)).ok).toBe(false)
++    await bindOrch()
++    expect((await directory()).orchLogin).toEqual({ clientId: orch, status: 'eligible' })
++    const denied = await signIn()
++    expect(denied.status).toBe(401)
++    expect(await denied.json()).toEqual({ error: 'API_KEY_DENIED' })
++    const prior = await ok(request(login, { apiKey, clientId: portal }))
++    for (const bearer of [prior.access_token, await token('other')]) expect((await request(keys, add, bearer)).ok).toBe(false)
++    for (const change of [{ password: 'wrong' }, { clientId: mail }, { clientId: 'unknown' }, { generation: 0 },
++      { scopes: ['offline_access'] }, { grants: 'all' }]) expect((await request(keys, { ...add, ...change }, owner)).ok).toBe(false)
++    const responses = await Promise.all([request(keys, add, owner), request(keys, add, owner)])
++    expect(responses.map((r) => r.status).sort()).toEqual([200, 409])
++    expect(await responses.find((r) => r.ok)!.json()).toEqual({ id })
++    const result = await directory()
++    expect(result.keys[0]).toMatchObject({ generation: 2, expiresAt: null, suffix: apiKey.slice(-4) })
++    expect(result.keys[0].grants.map((g: any) => g.clientId)).toEqual([portal, mail, orch])
++    expect(result.events[0]).toMatchObject({ action: 'login_added', clientId: orch })
++    expect((await request('/oauth2/v1/userinfo', undefined, prior.access_token)).ok).toBe(false)
++    await ok(request(login, { apiKey, clientId: mail }))
++    const { code } = await ok(signIn())
++    const tokens = await ok(redeem(code, { client_id: orch, redirect_uri: callback }))
++    expect(tokens).toMatchObject({ client_id: orch, scope: 'openid profile' })
++    expect(tokens.refresh_token).toBeUndefined()
++    expect(await ok(request('/oauth2/v1/userinfo', undefined, tokens.access_token))).toMatchObject({ sub: 'owner' })
++    const appId = (db.prepare('SELECT id FROM app WHERE clientId=?').get(orch) as { id: number }).id
++    await revokeUserAppBinding(env.DB, 1, appId)
++    await recordUserAppLogin(env.DB, 1, orch, 0, 'openid profile')
++    expect((await signIn()).status).toBe(401)
++    await ok(request(login, { apiKey, clientId: mail }))
++  })
++  it('binds addLogin proof to one app and rechecks consent, mandatory MFA and key kind', async () => {
++    const { id } = await issue({ grants: [{ clientId: portal }] })
++    const access = await issue({ kind: 'access', grants: [{ clientId: mail, scopes: ['messages:read'] }] })
++    await bindOrch()
++    const add = { action: 'addLogin', clientId: orch, generation: 1, id, password }
++    expect((await request(keys, { ...add, id: access.id }, owner)).ok).toBe(false)
++    Object.assign(env, { EMAIL_PROVIDER_NAME: 'resend', RESEND_API_KEY: 'fixture', RESEND_SENDER_ADDRESS: 'sender@example.test' })
++    vi.spyOn(emailService, 'sendEmailMfa').mockResolvedValue('654321')
++    db.exec("UPDATE user SET mfaTypes='email' WHERE id=1")
++    const start = await request(keys, add, owner)
++    expect(start.status).toBe(202)
++    const { challenge } = await start.json() as any
++    const confirm = () => request(keys + '/confirm', { challenge, emailCode: '654321' }, owner)
++    db.prepare('UPDATE user_app_consent SET deletedAt=CURRENT_TIMESTAMP WHERE appId=(SELECT id FROM app WHERE clientId=?)').run(orch)
++    expect((await ok(request(keys, undefined, owner))).orchLogin.status).toBe('consent_required')
++    expect((await confirm()).ok).toBe(false)
++    expect((await confirm()).status).toBe(409)
++    db.exec('UPDATE user_app_consent SET deletedAt=NULL')
++    db.prepare('UPDATE app SET useSystemMfaConfig=0,requireOtpMfa=1 WHERE clientId=?').run(orch)
++    expect((await ok(request(keys, undefined, owner))).orchLogin.status).toBe('interactive_required')
++    expect((await request(keys, add, owner)).ok).toBe(false)
++    expect((await ok(request(keys, undefined, owner))).keys.find((k: any) => k.id === id).grants).toHaveLength(1)
++  })
++  it('consumes a successful email proof once for the requested app and preserves the expiry', async () => {
++    const expiresAt = Date.now() + 600000
++    const { id, apiKey } = await issue({ grants: [{ clientId: portal }], expiresAt })
++    await bindOrch()
++    Object.assign(env, { EMAIL_PROVIDER_NAME: 'resend', RESEND_API_KEY: 'fixture', RESEND_SENDER_ADDRESS: 'sender@example.test' })
++    vi.spyOn(emailService, 'sendEmailMfa').mockResolvedValue('654321')
++    db.exec("UPDATE user SET mfaTypes='email' WHERE id=1")
++    const start = await request(keys, { action: 'addLogin', clientId: orch, generation: 1, id, password }, owner)
++    expect(start.status).toBe(202)
++    const { challenge } = await start.json() as any
++    const confirm = (emailCode: string) => request(keys + '/confirm', { challenge, emailCode, clientId: mail }, owner)
++    expect((await confirm('111111')).status).toBe(403)
++    expect((await request(login, { apiKey, clientId: orch })).status).toBe(401)
++    expect(await ok(confirm('654321'))).toEqual({ id })
++    expect((await confirm('654321')).status).toBe(409)
++    expect((await ok(request(keys, undefined, owner))).keys[0]).toMatchObject({ expiresAt, generation: 2 })
++    expect((await request(login, { apiKey, clientId: mail })).status).toBe(401)
++    await ok(request(login, { apiKey, clientId: orch }))
++  })
++  it('rejects disabled, expired and revoked keys, and diagnoses a mismatched callback without exposing it', async () => {
++    const { id } = await issue({ grants: [{ clientId: portal }] })
++    await bindOrch()
++    const add = { action: 'addLogin', clientId: orch, generation: 1, id, password }
++    for (const state of ['disabled', 'expired', 'revoked']) {
++      db.prepare('UPDATE naccount_api_key SET status=?,expiresAt=? WHERE id=?').run(state === 'expired' ? 'active' : state, state === 'expired' ? 1 : null, id)
++      expect((await request(keys, add, owner)).status).toBe(409)
++    }
++    db.prepare('UPDATE app SET redirectUris=? WHERE clientId=?').run('https://other.example.test/callback', orch)
++    const dir = await ok(request(keys, undefined, owner))
++    expect(dir.orchLogin).toEqual({ clientId: orch, status: 'configuration_required' })
++    expect(dir.apps.some((a: any) => a.clientId === orch)).toBe(false)
++    expect(JSON.stringify(dir)).not.toContain('other.example.test')
++  })
+   it('supports the portal callback without client_id, and only one simultaneous redemption wins', async () => {
+     const { apiKey } = await issue({ grants: [{ clientId: portal }, { clientId: mail }] })
+     const redirectUri = issuer + '/account'
+diff --git a/server/src/pages/account/ApiKeysDialog.test.tsx b/server/src/pages/account/ApiKeysDialog.test.tsx
+index 3229d31899421ed1c90129a29c18f10af273213b..55e99ad53d887b9cc47b7671a50e396515193567 100644
+--- a/server/src/pages/account/ApiKeysDialog.test.tsx
++++ b/server/src/pages/account/ApiKeysDialog.test.tsx
+@@ -22,6 +22,33 @@ beforeEach(() => {
+ afterEach(() => { render(null, root); root.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+ 
+ describe('API key dialogs', () => {
++  it('adds only the explicitly selected login app, confirms the target and reloads without displaying a secret', async () => {
++    const orch = { clientId: 'orchestrator-hub-spa', name: 'Orchestrator', access: [], canAddLogin: true }
++    const login = { ...key, kind: 'login', grants: [{ clientId: 'mail', scopes: ['openid', 'profile'] }] }
++    const data = { ...directory, orchLogin: { clientId: orch.clientId, status: 'eligible' }, keys: [login, { ...key, id: 'access' }],
++      apps: [...directory.apps.map((a) => ({ ...a, canAddLogin: true })), orch] }
++    const fetcher = vi.fn().mockResolvedValueOnce(Response.json(data))
++      .mockResolvedValueOnce(Response.json({ challenge: 'once', required: ['emailCode'] }, { status: 202 }))
++      .mockResolvedValueOnce(Response.json({ id: login.id }))
++      .mockResolvedValueOnce(Response.json({ ...data, keys: [{ ...login, generation: 3,
++        grants: [...login.grants, { clientId: orch.clientId, scopes: ['openid', 'profile'] }] }] }))
++    vi.stubGlobal('fetch', fetcher)
++    render(<ApiKeysDialog locale='zh' accessToken='portal' onClose={() => {}} />, root)
++    await waitFor(() => expect(root.textContent).toContain('尚未授权 Orchestrator'))
++    fireEvent.click(button('添加登录应用'))
++    await waitFor(() => expect(field('应用').value).toBe(''))
++    expect(root.querySelectorAll('option')).toHaveLength(2)
++    field('应用').value = orch.clientId; field('当前密码').value = 'test'
++    fireEvent.click(button('添加登录应用'))
++    await waitFor(() => expect(field('邮箱验证码')).toBeTruthy())
++    expect(root.textContent).toContain('Orchestrator · orchestrator-hub-spa')
++    expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ action: 'addLogin', id: login.id, generation: 2, clientId: orch.clientId, password: 'test' })
++    field('邮箱验证码').value = '654321'; fireEvent.click(button('验证'))
++    await waitFor(() => expect(root.textContent).toContain('Orchestrator · openid profile'))
++    expect(JSON.parse(fetcher.mock.calls[2][1].body)).toEqual({ challenge: 'once', emailCode: '654321' })
++    expect(root.textContent).not.toContain('添加登录应用')
++    expect(root.querySelector('code')).toBeNull()
++  })
+   it('renders activity only while expanded and resolves names without reloading the directory', async () => {
+     const events = Array.from({ length: 30 }, (_, i) => ({ createdAt: key.lastUsedAt - i, action: 'access',
+       keyId: i ? key.id : 'deadbeef-removed', clientId: i ? 'mail' : 'retired-app' }))
+diff --git a/server/src/pages/account/ApiKeysDialog.tsx b/server/src/pages/account/ApiKeysDialog.tsx
+index a189df41753b8e6fff336786bfda901124b6863f..dc546558b1e824e7d5f97f73abb3cb26259f24ad 100644
+--- a/server/src/pages/account/ApiKeysDialog.tsx
++++ b/server/src/pages/account/ApiKeysDialog.tsx
+@@ -9,11 +9,12 @@ interface Key {
+   grants: Grant[]; expiresAt: number | null; lastUsedAt: number | null; lastClientId: string | null
+ }
+ interface Directory {
+-  apps: { clientId: string; name: string; access: string[] }[]; keys: Key[];
++  apps: { clientId: string; name: string; access: string[]; canAddLogin?: boolean }[]; keys: Key[];
++  orchLogin?: { clientId: string; status: string }
+   events: { keyId: string; action: string; clientId: string | null; createdAt: number }[];
+   passwordRequired: boolean; otpRequired: boolean; canCreate: boolean
+ }
+-type Action = 'create' | 'rotate' | 'enable' | 'disable' | 'revoke'
++type Action = 'create' | 'rotate' | 'enable' | 'disable' | 'revoke' | 'addLogin'
+ type Challenge = { challenge: string; required: string[] }
+ const path = '/account/api/keys'
+ 
+@@ -21,7 +22,9 @@ function validDirectory(data: Directory) {
+   const scopes = (values: unknown) => Array.isArray(values) && values.every((value) => typeof value === 'string')
+   const timestamp = (ms: number) => Number.isSafeInteger(ms) && ms > 0 && ms <= 8640000000000000
+   return typeof data?.canCreate === 'boolean' && typeof data.passwordRequired === 'boolean' && typeof data.otpRequired === 'boolean' &&
+-    Array.isArray(data.apps) && data.apps.every((app) => typeof app?.clientId === 'string' && typeof app.name === 'string' && scopes(app.access)) &&
++    (!data.orchLogin || (typeof data.orchLogin.clientId === 'string' && typeof data.orchLogin.status === 'string')) &&
++    Array.isArray(data.apps) && data.apps.every((app) => typeof app?.clientId === 'string' && typeof app.name === 'string' && scopes(app.access) &&
++      (app.canAddLogin === undefined || typeof app.canAddLogin === 'boolean')) &&
+     Array.isArray(data.keys) && data.keys.every((item) => typeof item?.id === 'string' && typeof item.name === 'string' &&
+       typeof item.suffix === 'string' && (item.kind === 'login' || item.kind === 'access') &&
+       (item.status === 'active' || item.status === 'disabled') && Number.isSafeInteger(item.generation) &&
+@@ -32,6 +35,21 @@ function validDirectory(data: Directory) {
+       timestamp(entry.createdAt) && (entry.clientId === null || typeof entry.clientId === 'string'))
+ }
+ 
++function additions(data: Directory, key: Key) {
++  if (key.kind !== 'login' || key.grants.length >= 32) return []
++  return data.apps.filter((app) => app.canAddLogin && !key.grants.some((g) => g.clientId === app.clientId))
++}
++
++function orchIssue(data: Directory, tr: (zh: string, en: string) => string) {
++  switch (data.orchLogin?.status) {
++  case undefined: case 'eligible': return null
++  case 'binding_required': return tr('请先用常规方式登录 Orchestrator。', 'Sign in to Orchestrator without an API key first.')
++  case 'consent_required': return tr('请在 Orchestrator 登录并确认授权。', 'Sign in to Orchestrator and confirm consent.')
++  case 'interactive_required': return tr('Orchestrator 要求交互式身份验证。', 'Orchestrator requires interactive authentication.')
++  default: return tr('Orchestrator 暂不可用，请检查应用登记和回调地址。', 'Check the Orchestrator registration and callback URL.')
++  }
++}
++
+ function RecentActivity({ data, title, events, appName, time }: {
+   data: Directory; title: string; events: Record<string, string>; appName: (id: string) => string; time: (ms: number) => string
+ }) {
+@@ -52,10 +70,10 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+ }) {
+   const tr = (zh: string, en: string) => locale === 'zh' ? zh : en
+   const labels = { create: tr('创建密钥', 'Create key'), rotate: tr('轮换', 'Rotate'), enable: tr('启用', 'Enable'),
+-    disable: tr('停用', 'Disable'), revoke: tr('撤销', 'Revoke') }
++    disable: tr('停用', 'Disable'), revoke: tr('撤销', 'Revoke'), addLogin: tr('添加登录应用', 'Add login app') }
+   const kinds = { login: tr('登录', 'Login'), access: tr('仅 API 调用', 'API access only') }
+   const events: Record<string, string> = { ...kinds, created: labels.create, rotated: labels.rotate,
+-    enabled: labels.enable, disabled: labels.disable, revoked: labels.revoke }
++    enabled: labels.enable, disabled: labels.disable, revoked: labels.revoke, login_added: labels.addLogin }
+   const [revision, refresh] = useState(0)
+   // Hide the previous account's directory, form and one-time secret before the new effect runs.
+   const read = useMemo(() => new AbortController(), [accessToken, revision])
+@@ -66,6 +84,7 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+   const [access, setAccess] = useState(false)
+   const [all, setAll] = useState(false)
+   const [challenge, setChallenge] = useState<Challenge | null>(null)
++  const [client, setClient] = useState('')
+   const [secret, setSecret] = useState('')
+   const [busy, setBusy] = useState(false)
+   const [error, setError] = useState('')
+@@ -82,7 +101,7 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+   const appNames = useMemo(() => new Map(data?.apps.map((app) => [app.clientId, app.name] as const)), [data?.apps])
+   const appName = (client: string) => appNames.get(client) || client
+   const choose = (next: Action | null, target: Key | null = null) => {
+-    setAction(next); setKey(target); setError(''); setChallenge(null); setAccess(false); setAll(false); setSecret('')
++    setAction(next); setKey(target); setError(''); setChallenge(null); setClient(''); setAccess(false); setAll(false); setSecret('')
+   }
+   const reload = () => { setError(''); setSecret(''); refresh((value) => value + 1) }
+   useEffect(() => {
+@@ -103,6 +122,13 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+     if (lock.current || !action || !data) return
+     const form = new FormData(event.currentTarget as HTMLFormElement)
+     const fields: Record<string, unknown> = challenge ? { challenge: challenge.challenge } : { action, id: key?.id, generation: key?.generation }
++    if (action === 'addLogin' && !challenge) {
++      const selected = String(form.get('clientId') || '')
++      if (!key || !additions(data, key).some((app) => app.clientId === selected)) {
++        setError(tr('请选择应用。', 'Choose an app.')); return
++      }
++      fields.clientId = selected; setClient(selected)
++    }
+     if (action === 'create' && !challenge) {
+       const grants = data.apps.flatMap((app, i) => {
+         if (!access) return all || form.has('app-' + i) ? [{ clientId: app.clientId, scopes: ['openid', 'profile'] }] : []
+@@ -126,7 +152,8 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+           !result.required.every((n) => ['emailCode', 'smsCode'].includes(n))) throw new Error('INVALID_CHALLENGE')
+         setChallenge(result); return
+       }
+-      if (!result.id || ((action === 'create' || action === 'rotate') && !/^nak_live_[\w-]{43}$/.test(result.apiKey ?? ''))) throw new Error('INVALID_RESULT')
++      if (!result.id || (action === 'addLogin' && (result.id !== key?.id || 'apiKey' in result)) ||
++        ((action === 'create' || action === 'rotate') && !/^nak_live_[\w-]{43}$/.test(result.apiKey ?? ''))) throw new Error('INVALID_RESULT')
+       choose(null)
+       if (result.apiKey) setSecret(result.apiKey)
+       else reload()
+@@ -143,8 +170,9 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+     }
+     finally { lock.current = false; setBusy(false) }
+   }
+-  const proof = action === 'create' || action === 'enable' || action === 'rotate'
+-  const button = (op: Action, item: Key) => <button type='button' class='btn' disabled={!data?.canCreate && (op === 'rotate' || op === 'enable')}
++  const issue = data && orchIssue(data, tr)
++  const proof = action === 'create' || action === 'enable' || action === 'rotate' || action === 'addLogin'
++  const button = (op: Action, item: Key) => <button type='button' class='btn' disabled={!data?.canCreate && (op === 'rotate' || op === 'enable' || op === 'addLogin')}
+     onClick={() => choose(op, item)}>{labels[op]}</button>
+   return <Dialog title={tr('API 密钥', 'API keys')} locale={locale} busy={busy} onClose={onClose} danger={action === 'revoke'}>
+     {error && <p role='alert' class='error-inline'>{error}</p>}
+@@ -159,6 +187,8 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+         onClick={() => choose('create')}>{labels.create}</button></div>
+       {!data.canCreate && <p>{tr('无法完成身份验证，请检查邮箱验证状态和二次验证方式。', 'Verification unavailable. Check your email verification status and MFA settings.')}</p>}
+       {!data.apps.length && <p>{tr('暂无可使用密钥的应用。', 'No eligible apps.')}</p>}
++      {issue && <details class='key-activity'><summary>{tr('Orchestrator 登录检查', 'Orchestrator sign-in check')}</summary>
++        <p class='muted'>{issue}</p></details>}
+       <ul class='session-list'>{data.keys.map((item) => {
+         const expired = item.expiresAt !== null && item.expiresAt <= Date.now()
+         return <li class='key-row' key={item.id}><strong>{item.name} · …{item.suffix}</strong>
+@@ -166,12 +196,24 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+           {item.grants.map((grant) => <p class='muted' key={grant.clientId}>{appName(grant.clientId)}{grant.scopes.length ? ' · ' + grant.scopes.join(' ') : ''}</p>)}
+           <p class='muted'>{tr('到期：', 'Expires: ')}{item.expiresAt ? time(item.expiresAt) : tr('永久', 'Never')}</p>
+           <p class='muted'>{tr('最近使用：', 'Last used: ')}{item.lastUsedAt ? time(item.lastUsedAt) + (item.lastClientId ? ' · ' + appName(item.lastClientId) : '') : '—'}</p>
+-          <div class='form-actions'>{!expired && (item.status === 'active' ? <>{button('rotate', item)}{button('disable', item)}</> : button('enable', item))}{button('revoke', item)}</div>
++          {!expired && item.kind === 'login' && item.status === 'active' && data.orchLogin?.status === 'eligible' &&
++            !item.grants.some((g) => g.clientId === data.orchLogin?.clientId) && <p class='muted'>{tr('尚未授权 Orchestrator', 'Orchestrator not granted')}</p>}
++          <div class='form-actions'>{!expired && (item.status === 'active' ? <>
++            {!!additions(data, item).length && button('addLogin', item)}{button('rotate', item)}{button('disable', item)}</> : button('enable', item))}{button('revoke', item)}</div>
+         </li>
+       })}</ul>
+       {!!data.events.length && <RecentActivity data={data} title={tr('最近活动', 'Recent activity')} events={events} appName={appName} time={time} />}
+     </> : <form key={challenge?.challenge || action} onSubmit={submit} method='post' autoComplete='off'>
+       <strong>{labels[action]} {key?.name}</strong>
++      {action === 'addLogin' && key && <>
++        {challenge ? <p>{appName(client)} · {client}</p> : <label class='field'>{tr('应用', 'App')}
++          <select class='inline-input' required name='clientId' disabled={busy}>
++            <option value=''>{tr('请选择应用', 'Choose an app')}</option>
++            {additions(data, key).map((app) => <option key={app.clientId} value={app.clientId}>{app.name} · {app.clientId}</option>)}
++          </select></label>}
++        <p class='muted'>{tr('持有此密钥的人将能以你的身份登录所选应用。请使用指定应用的方式重新获取令牌。',
++          'Anyone holding this key can sign in to the selected app as you. Request fresh tokens with an explicit client ID.')}</p>
++      </>}
+       {challenge && <p role='status'>{tr('请输入刚收到的验证码，5 分钟内有效。', 'Enter the code you just received. It expires in 5 minutes.')}</p>}
+       {challenge ? challenge.required.map((name) => <label class='field' key={name}>
+         {name === 'emailCode' ? tr('邮箱验证码', 'Email code') : tr('短信验证码', 'SMS code')}
+diff --git a/server/src/services/apiKeyManagement.ts b/server/src/services/apiKeyManagement.ts
+index b6d9023a4ce09d2ca51c4c0d978f813ee17e92e9..00d42c4858d61ced4bafe4181ee48cfe72bb7879 100644
+--- a/server/src/services/apiKeyManagement.ts
++++ b/server/src/services/apiKeyManagement.ts
+@@ -1,7 +1,7 @@
+ import { emailService, smsService } from 'services'
+ import { actorWithApp, digest } from './accountActor'
+ import { capabilities, emailReady, enforceLimits, smsReady, verifyCurrentCredentials } from './accountSecurity'
+-import { C, deny, Grant, grantsFor, Kind, randomSecret, targets } from './apiKeyPolicy'
++import { C, deny, Grant, grantsFor, keyDirectory, Kind, randomSecret } from './apiKeyPolicy'
+ 
+ type Owner = Awaited<ReturnType<typeof actorWithApp>>
+ function proofPolicy(c: C, { user, app }: Owner) {
+@@ -16,6 +16,7 @@ function proofPolicy(c: C, { user, app }: Owner) {
+ }
+ 
+ type Intent = { action: 'create'; kind: Kind; name: string; grants: Grant[]; expiresAt: number | null }
++  | { action: 'addLogin'; id: string; generation: number; grant: Grant; previous: string }
+   | { action: 'rotate' | 'enable'; id: string; generation: number }
+ const guard = ({ user, app }: Owner, c: C) => digest(JSON.stringify([user.securityVersion, user.password,
+   user.email, user.emailVerified, user.otpSecret, user.otpVerified, user.mfaTypes, user.smsPhoneNumber,
+@@ -24,25 +25,40 @@ const guard = ({ user, app }: Owner, c: C) => digest(JSON.stringify([user.securi
+ export async function list(c: C) {
+   const context = await actorWithApp(c)
+   const { user } = context
+-  const [apps, keys, events] = await Promise.all([
+-    targets(c, user),
++  const [{ apps, orchLogin }, keys, events] = await Promise.all([
++    keyDirectory(c, user, true),
+     c.env.DB.prepare(`SELECT id,name,kind,suffix,status,createdAt,expiresAt,lastUsedAt,lastClientId,grants,generation
+       FROM naccount_api_key WHERE userId=? AND status<>'revoked' ORDER BY createdAt DESC`).bind(user.id).all<{ grants: string }>(),
+     c.env.DB.prepare(`SELECT keyId,action,clientId,createdAt FROM naccount_api_key_event
+       WHERE userId=? ORDER BY id DESC LIMIT 30`).bind(user.id).all(),
+   ])
+   const { caps, canCreate } = proofPolicy(c, context)
+-  return c.json({ apps: apps.map(({ clientId, name, login, access }) => ({ clientId, name, login, access })),
++  return c.json({ orchLogin, apps: apps.map(({ clientId, name, login, access }) => ({ clientId, name, login, access,
++    canAddLogin: clientId !== c.env.NACCOUNT_PORTAL_CLIENT_ID })),
+     keys: keys.results.map((row) => ({ ...row, grants: JSON.parse(row.grants) })), events: events.results,
+     passwordRequired: caps.passwordRequired, otpRequired: caps.otpRequired, canCreate })
+ }
+ 
++// The portal owner can add one current binding, never change key type, lifetime,
++// or existing grants. The exact snapshot is part of the MFA intent.
++async function loginIntent(c: C, { user }: Owner, id: string, generation: number, clientId: string) {
++  if (!id || !clientId || clientId === c.env.NACCOUNT_PORTAL_CLIENT_ID) deny(400)
++  const row = await c.env.DB.prepare(`SELECT grants FROM naccount_api_key WHERE id=? AND userId=? AND securityVersion=?
++    AND kind='login' AND status='active' AND generation=? AND (expiresAt IS NULL OR expiresAt>?)`)
++    .bind(id, user.id, user.securityVersion ?? 0, generation, Date.now()).first<{ grants: string }>()
++  if (!row) deny(409)
++  const existing: Grant[] = JSON.parse(row.grants)
++  if (existing.length >= 32 || existing.some((g) => g.clientId === clientId)) deny(409)
++  const [grant] = await grantsFor(c, user, 'login', [{ clientId }])
++  return { action: 'addLogin' as const, id, generation, grant, previous: row.grants }
++}
++
+ async function apply(c: C, { user }: Owner, intent: Intent) {
+   const now = Date.now()
+   const version = user.securityVersion ?? 0
+   const owner = 'EXISTS(SELECT 1 FROM user WHERE id=? AND securityVersion=? AND isActive=1 AND deletedAt IS NULL)'
+   const id = intent.action === 'create' ? crypto.randomUUID() : intent.id
+-  const secret = intent.action === 'enable' ? null : randomSecret('nak_live_')
++  const secret = intent.action === 'create' || intent.action === 'rotate' ? randomSecret('nak_live_') : null
+   const hash = secret && await digest(secret)
+   const suffix = secret?.slice(-4)
+   const db = c.env.DB
+@@ -55,6 +71,23 @@ async function apply(c: C, { user }: Owner, intent: Intent) {
+       SELECT ?,?,?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM naccount_api_key WHERE userId=? AND status<>'revoked')<20 AND ` + owner)
+       .bind(id, user.id, version, intent.name, intent.kind, JSON.stringify(grants), hash, suffix, now, intent.expiresAt,
+         user.id, user.id, version).run()
++  } else if (intent.action === 'addLogin') {
++    const { clientId, appId } = intent.grant
++    if (clientId === c.env.NACCOUNT_PORTAL_CLIENT_ID) deny(409)
++    const [current] = await grantsFor(c, user, 'login', [{ clientId }])
++    if (JSON.stringify(current) !== JSON.stringify(intent.grant)) deny(409)
++    // An unbind can shrink grants without incrementing generation. Check both
++    // and fence loss of the target binding at the write, not just before MFA.
++    result = await db.prepare(`UPDATE naccount_api_key SET grants=json_insert(grants,'$[#]',json(?)),generation=generation+1
++      WHERE id=? AND userId=? AND securityVersion=? AND generation=? AND grants=? AND kind='login' AND status='active'
++      AND (expiresAt IS NULL OR expiresAt>?) AND EXISTS (
++        SELECT 1 FROM naccount_user_app_binding b JOIN app a ON a.id=b.appId AND a.clientId=b.clientId
++        JOIN naccount_first_party_app f ON f.clientId=a.clientId
++        WHERE b.userId=? AND b.securityVersion=? AND b.appId=? AND b.clientId=? AND b.revokedAt IS NULL
++        AND a.isActive=1 AND a.deletedAt IS NULL AND (?=0 OR EXISTS (SELECT 1 FROM user_app_consent uc
++          WHERE uc.userId=b.userId AND uc.appId=b.appId AND uc.deletedAt IS NULL))) AND ` + owner)
++      .bind(JSON.stringify(current), id, user.id, version, intent.generation, intent.previous, Date.now(),
++        user.id, version, appId, clientId, c.env.ENABLE_USER_APP_CONSENT ? 1 : 0, user.id, version).run()
+   } else {
+     const rotate = intent.action === 'rotate'
+     result = await db.prepare(`UPDATE naccount_api_key SET generation=generation+1,` +
+@@ -72,6 +105,7 @@ export async function change(c: C) {
+   const body = await c.req.json()
+   const { action, id, generation } = body
+   const allowed = action === 'create' ? ['action', 'name', 'kind', 'grants', 'expiresAt', 'password', 'otp']
++    : action === 'addLogin' ? ['action', 'id', 'generation', 'clientId', 'password', 'otp']
+     : ['action', 'id', 'generation', 'password', 'otp']
+   if (Object.keys(body).some((k) => !allowed.includes(k))) deny(400)
+   if (action === 'disable' || action === 'revoke') {
+@@ -91,6 +125,8 @@ export async function change(c: C) {
+     if (Array.isArray(body.grants) && body.grants.some((item: unknown) => !item || typeof item !== 'object' ||
+       Object.keys(item).some((k) => k !== 'clientId' && k !== 'scopes'))) deny(400)
+     intent = { action, name: name.trim(), kind, expiresAt, grants: await grantsFor(c, user, kind, body.grants) }
++  } else if (action === 'addLogin' && typeof id === 'string' && Number.isSafeInteger(generation) && typeof body.clientId === 'string') {
++    intent = await loginIntent(c, context, id, generation, body.clientId)
+   } else if ((action === 'rotate' || action === 'enable') && typeof id === 'string' && Number.isSafeInteger(generation)) {
+     intent = { action, id, generation }
+   } else deny(400)
+diff --git a/server/src/services/apiKeyPolicy.ts b/server/src/services/apiKeyPolicy.ts
+index ae488505fee3b8496e26576164736d7fda5516a9..04250fe8f3fd3bb99208a3a9602ab810c8ffe664 100644
+--- a/server/src/services/apiKeyPolicy.ts
++++ b/server/src/services/apiKeyPolicy.ts
+@@ -29,14 +29,18 @@ const hasProfile = (raw: string) => {
+ }
+ interface AppRow {
+   id: number; name: string; clientId: string; redirectUris: string; audience: string; delegationScopes: string;
+-  schedulable: number; bound: string; consent: string | null; configured: string; useSystemMfaConfig: number;
++  schedulable: number; bound: string | null; consent: string | null; configured: string; useSystemMfaConfig: number;
+   requireEmailMfa: number; requireOtpMfa: number; requireSmsMfa: number; mfaTypes: string
+ }
+ 
+ // Explicit first-party registry only. Never infer a trust relationship from a name or URL.
+-export async function targets(c: C, user: Pick<userModel.Record, 'id' | 'securityVersion'>) {
++type Subject = Pick<userModel.Record, 'id' | 'securityVersion'>
++export async function keyDirectory(c: C, user: Subject, diagnose = false) {
+   const portal = c.env.NACCOUNT_PORTAL_CLIENT_ID
+   if (!portal || c.env.PG_CONNECTION_STRING) deny(503)
++  const orch = c.env.NACCOUNT_ORCH_SPA_CLIENT_ID || 'orchestrator-hub-spa'
++  const callback = (c.env.NACCOUNT_ORCH_ORIGIN || 'https://orch.yamiyu.com') + '/auth/callback'
++  const orchLogin = { clientId: orch, status: 'unavailable' }
+   const { results } = await c.env.DB.prepare(`SELECT a.id,a.name,a.clientId,a.redirectUris,a.useSystemMfaConfig,
+     a.requireEmailMfa,a.requireOtpMfa,a.requireSmsMfa,f.audience,f.delegationScopes,f.schedulable,
+     b.scopes AS bound,uc.scopes AS consent,u.mfaTypes,
+@@ -48,26 +52,38 @@ export async function targets(c: C, user: Pick<userModel.Record, 'id' | 'securit
+       AND b.securityVersion=u.securityVersion AND b.revokedAt IS NULL
+     LEFT JOIN user_app_consent uc ON uc.appId=a.id AND uc.userId=u.id AND uc.deletedAt IS NULL
+     WHERE a.isActive=1 AND a.deletedAt IS NULL AND a.type='spa'
+-      AND (a.clientId=? OR (f.clientId IS NOT NULL AND b.userId IS NOT NULL)) ORDER BY a.id`)
+-    .bind(user.id, user.securityVersion ?? 0, portal).all<AppRow>()
+-  return results.flatMap((a) => {
++      AND (a.clientId=? OR (f.clientId IS NOT NULL AND (b.userId IS NOT NULL OR a.clientId=?))) ORDER BY a.id`)
++    .bind(user.id, user.securityVersion ?? 0, portal, diagnose ? orch : null).all<AppRow>()
++  const apps = results.flatMap((a) => {
+     const own = a.clientId === portal
+     const redirects = (a.redirectUris || '').split(',')
++    const isOrch = !own && a.clientId === orch
++    const exclude = (reason: string): never[] => {
++      if (isOrch) orchLogin.status = reason
++      return []
++    }
+     if (own && !redirects.includes(c.env.AUTH_SERVER_URL.replace(/\/$/, '') + '/account')) return []
+-    if (!hasProfile(a.configured || '') || (!own && (!hasProfile(a.bound || '') ||
+-      (c.env.ENABLE_USER_APP_CONSENT && !hasProfile(a.consent || ''))))) return []
++    if (!hasProfile(a.configured || '') || (isOrch && !redirects.includes(callback))) return exclude('configuration_required')
++    if (!own && !hasProfile(a.bound || '')) return exclude('binding_required')
++    if (!own && c.env.ENABLE_USER_APP_CONSENT && !hasProfile(a.consent || '')) return exclude('consent_required')
+     // A static key is not an interactive second factor. Never satisfy enforced app MFA with it.
+     const enrollment = c.env.ENFORCE_ONE_MFA_ENROLLMENT ?? []
+     const missingEnrollment = enrollment.length > 0 && !enrollment.some((factor) => (a.mfaTypes || '').split(',').includes(factor))
+     const forced = a.useSystemMfaConfig
+       ? c.env.EMAIL_MFA_IS_REQUIRED || c.env.SMS_MFA_IS_REQUIRED || c.env.OTP_MFA_IS_REQUIRED || missingEnrollment
+       : a.requireEmailMfa || a.requireSmsMfa || a.requireOtpMfa
+-    if (forced) return []
++    if (forced) return exclude('interactive_required')
++    if (isOrch) orchLogin.status = 'eligible'
+     const api = !own && a.schedulable && a.audience ? (a.delegationScopes || '').split(/\s+/).filter((s) =>
+       s && !['openid', 'profile', 'offline_access', 'loom.bind'].includes(s)) : []
+     return [{ appId: a.id, name: own ? 'NAccount' : a.name, clientId: a.clientId, redirects,
+       audience: a.audience, login: loginScopes, access: validScopes(api) ? api : [] }]
+   })
++  return { apps, orchLogin }
++}
++
++export async function targets(c: C, user: Subject) {
++  return (await keyDirectory(c, user)).apps
+ }
+ 
+ export async function grantsFor(c: C, user: Pick<userModel.Record, 'id' | 'securityVersion'>, kind: Kind, selection: unknown) {

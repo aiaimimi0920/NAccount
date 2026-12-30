@@ -1,0 +1,229 @@
+From a4f1dabefc4555587cb2bd5fb0591ab3cf54cdef Mon Sep 17 00:00:00 2001
+From: aiaimimi0920 <153103332+aiaimimi0920@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 05:38:58 +0800
+Subject: [PATCH] fix(account): allow Google and GitHub linking on Workers
+ without following redirects
+
+NAccount-Patch-Topic: user-portal
+---
+ .../__tests__/normal/account-social.test.ts   | 27 ++++++++++++++++---
+ server/src/pages/account/Account.test.tsx     | 18 +++++++++++++
+ server/src/pages/account/Account.tsx          | 20 +++++++++-----
+ server/src/pages/account/i18n.ts              | 12 +++++++--
+ server/src/services/accountSocial.ts          | 18 ++++++++++---
+ 5 files changed, 80 insertions(+), 15 deletions(-)
+
+diff --git a/server/src/__tests__/normal/account-social.test.ts b/server/src/__tests__/normal/account-social.test.ts
+index 17f19296ec759dcc5670231649727ee5dd5f0bdf..77a1aa9461d8a20d146a306231eb303bf15b0bf6 100644
+--- a/server/src/__tests__/normal/account-social.test.ts
++++ b/server/src/__tests__/normal/account-social.test.ts
+@@ -106,6 +106,7 @@ describe('self-service social identities (D1)', () => {
+     expect(value.url.searchParams.get('code_challenge')).toHaveLength(43)
+     const response = await finish(value)
+     expect(response.headers.get('location')).toBe('/account?link_result=success')
++    for (const [, init] of providerFetch.mock.calls) expect(init.redirect).toBe('manual')
+     expect(db.prepare('SELECT count(*) AS count FROM user').get()).toEqual({ count: 2 })
+     const login = await app.request(provider === 'Google' ? '/simulate-google-login' : '/simulate-github-login', {}, env)
+     expect(login.status).toBe(200)
+@@ -133,8 +134,11 @@ describe('self-service social identities (D1)', () => {
+     if (kind === 'browser') value.cookie = '__Host-naccount-link-google=wrong-browser'
+     if (kind === 'state') value.state += 'x'
+     if (kind === 'expired') db.prepare('UPDATE naccount_link_request SET expiresAt=0').run()
+-    const response = await finish(value, kind === 'cancelled' ? '&error=access_denied' : kind === 'duplicate' ? '&state=another' : '')
+-    expect(response.headers.get('location')).toBe('/account?link_result=failed')
++    const response = kind === 'cancelled'
++      ? await app.request(`${value.callback}?state=${value.state}&error=access_denied`, { headers: { Cookie: value.cookie } }, env)
++      : await finish(value, kind === 'duplicate' ? '&state=another' : '')
++    expect(response.headers.get('location')).toBe(kind === 'cancelled' ? '/account?link_result=cancelled' : '/account?link_result=failed')
++    if (kind === 'cancelled') expect((await finish(value)).headers.get('location')).toBe('/account?link_result=failed')
+     expect(providerFetch).not.toHaveBeenCalled()
+     expect(await identity.list(env.DB, 1)).toEqual([])
+   })
+@@ -183,11 +187,28 @@ describe('self-service social identities (D1)', () => {
+     expect(await response.json()).toMatchObject({ canManage: false })
+     expect((await post('/account/api/social/unlink', { provider: 'Google', password })).status).toBe(400)
+   })
++  it.each(['Google', 'GitHub'] as const)('rejects %s token redirects without following them or replaying the code', async (provider) => {
++    const value = await start(provider)
++    providerFetch.mockResolvedValueOnce(new Response(null, { status: 307, headers: { Location: 'https://other.example.test/' } }))
++    expect((await finish(value)).headers.get('location')).toBe('/account?link_result=provider')
++    expect((await finish(value)).headers.get('location')).toBe('/account?link_result=failed')
++    expect(providerFetch).toHaveBeenCalledTimes(1)
++    expect(providerFetch.mock.calls[0][1].redirect).toBe('manual')
++    expect(await identity.list(env.DB, 1)).toEqual([])
++  })
++  it('rejects a GitHub user redirect without forwarding the bearer token', async () => {
++    providerFetch.mockResolvedValueOnce(Response.json({ access_token: 'fixture-token' }))
++      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { Location: 'https://other.example.test/' } }))
++    expect((await finish(await start('GitHub'))).headers.get('location')).toBe('/account?link_result=provider')
++    expect(providerFetch).toHaveBeenCalledTimes(2)
++    expect(providerFetch.mock.calls[1][1].redirect).toBe('manual')
++    expect(await identity.list(env.DB, 1)).toEqual([])
++  })
+   it('fails closed and consumes the transaction if the provider is unavailable', async () => {
+     const value = await start()
+     providerFetch.mockRejectedValue(new Error('sensitive-provider-details'))
+     const response = await finish(value)
+-    expect(response.headers.get('location')).toBe('/account?link_result=failed')
++    expect(response.headers.get('location')).toBe('/account?link_result=provider')
+     expect(await response.text()).not.toContain('sensitive')
+     expect(db.prepare('SELECT count(*) AS count FROM naccount_link_request').get()).toEqual({ count: 0 })
+   })
+diff --git a/server/src/pages/account/Account.test.tsx b/server/src/pages/account/Account.test.tsx
+index 2fdadc235e4ffe0f22d9f5229b2a1b723a8a4ede..e282d9536b564a7b23674d2cf13802bd87530ffc 100644
+--- a/server/src/pages/account/Account.test.tsx
++++ b/server/src/pages/account/Account.test.tsx
+@@ -37,6 +37,24 @@ afterEach(async () => {
+ })
+ 
+ describe('ordinary-user account center', () => {
++  it.each([
++    ['provider', '未能确认第三方账号身份'], ['cancelled', '授权已取消'], ['failed', '绑定未完成'],
++  ])('explains %s without claiming ownership or replaying authorization', async (result, message) => {
++    window.history.replaceState(null, '', '/account?link_result=' + result + '#profile')
++    vi.mocked(auth.restore).mockResolvedValue('access')
++    vi.mocked(auth.profile).mockResolvedValue({ authId: 'owner', email: 'owner@example.test', emailVerified: true })
++    root.render(<Account initialConfig={Promise.resolve(config)} />)
++    await waitFor(() => expect(getByRole(container, 'alert').textContent).toContain(message))
++    expect(location.search + location.hash).toBe('#profile')
++    expect(container.textContent).not.toContain('占用')
++    fireEvent.click(getByRole(container, 'button', { name: /当前语言/ }))
++    await waitFor(() => expect(getByRole(container, 'alert').textContent).not.toContain(message))
++    fireEvent.click(getByRole(getByRole(container, 'alert'), 'button'))
++    await waitFor(() => expect(queryByRole(container, 'alert')).toBeNull())
++    await waitFor(() => expect(document.activeElement?.id).toBe('connections-title'))
++    expect(auth.profile).toHaveBeenCalledTimes(1)
++    expect(auth.request).not.toHaveBeenCalled()
++  })
+   it('shows the active language and persists it across a URL with an explicit locale', async () => {
+     window.history.replaceState(null, '', '/account?locale=en#profile')
+     root.render(<Account />)
+diff --git a/server/src/pages/account/Account.tsx b/server/src/pages/account/Account.tsx
+index 17ea9801bb7cc5f8948f87ba6b229fdf927a1de6..e4250ac55e7e797e8e25af609ca783ee6308f7b3 100644
+--- a/server/src/pages/account/Account.tsx
++++ b/server/src/pages/account/Account.tsx
+@@ -35,6 +35,7 @@ export default function Account({ initialConfig }: { initialConfig?: Promise<aut
+   const [accessToken, setAccessToken] = useState<string | null>(null)
+   const [busy, setBusy] = useState(true)
+   const [error, setError] = useState('')
++  const [linkError, setLinkError] = useState<'failed' | 'provider' | 'cancelled' | null>(null)
+   const { notices, setNotice } = useNotices(t.dismiss)
+   const [attempt, setAttempt] = useState(0)
+   const [section, setSection] = useState(auth.portalSection)
+@@ -74,15 +75,15 @@ export default function Account({ initialConfig }: { initialConfig?: Promise<aut
+         if (nextConfig instanceof auth.PortalError) throw nextConfig
+         setConfig(nextConfig)
+         const result = new URLSearchParams(window.location.search).get('link_result')
+-        if (result) {
+-          window.history.replaceState(null, '', window.location.pathname + window.location.hash)
+-          if (result === 'failed') setError(t.socialBindFailed)
+-        }
++        if (result) window.history.replaceState(null, '', window.location.pathname + window.location.hash)
+         const restored = await auth.restore(nextConfig)
+         const token = restored ?? (typeof auth.restoreFromSso === 'function' ? await auth.restoreFromSso(nextConfig, () => !cancelled) : null)
+         if (cancelled) return
+         const nextUser = token ? await auth.profile(nextConfig, token) : null
+-        if (!cancelled) { setAccessToken(token); setUser(forSection(nextUser)) }
++        if (!cancelled) {
++          setLinkError(nextUser && (result === 'failed' || result === 'provider' || result === 'cancelled') ? result : null)
++          setAccessToken(token); setUser(forSection(nextUser))
++        }
+       } catch (cause) {
+         if (!cancelled) setError(errors[cause instanceof auth.PortalError ? cause.code : 'REQUEST_FAILED'])
+       } finally { if (!cancelled) setBusy(false) }
+@@ -203,6 +204,13 @@ export default function Account({ initialConfig }: { initialConfig?: Promise<aut
+       {user && <h1>{sections[section]}</h1>}
+       {busy && !user && <p class='entry-status' role='status'><Icon name='shield' />{t.processing}</p>}
+       {error && <section class='error-banner' role='alert'><p>{error}</p><button class='btn' disabled={busy} onClick={() => setAttempt(attempt + 1)}>{t.retry}</button></section>}
++      {linkError && !error && user && section === 'profile' && <section class='error-banner' role='alert'>
++        <p>{t.linkErrors[linkError]}</p>
++        <button type='button' class='btn' onClick={() => {
++          setLinkError(null)
++          requestAnimationFrame(() => workspace.current?.querySelector<HTMLElement>('#connections-title')?.focus())
++        }}>{t.connections}</button>
++      </section>}
+       {!user && config && !busy && <section class='entry-card' aria-label={t.entryAria}>
+         <div class='identity-strip'><h1>{t.navProfile}</h1></div>
+         <p>{t.entryDescription}</p>
+@@ -250,7 +258,7 @@ export default function Account({ initialConfig }: { initialConfig?: Promise<aut
+     {authDialog && config && <AuthDialog config={config} signup={authDialog === 'signup'}
+       policy={authDialog === 'login' || authDialog === 'signup' ? undefined : authDialog} locale={locale}
+       onClose={() => setAuthDialog(null)} onLocaleChange={changeLocale}
+-      onAuthenticated={(token, nextUser) => { setAccessToken(token); setUser(forSection(nextUser)); setAuthDialog(null); setError('') }} />}
++      onAuthenticated={(token, nextUser) => { setAccessToken(token); setUser(forSection(nextUser)); setAuthDialog(null); setError(''); setLinkError(null) }} />}
+     {sessionsOpen === 'keys' && accessToken && <ApiKeysDialog accessToken={accessToken} locale={locale} onClose={() => setSessionsOpen(null)} />}
+     {sessionsOpen === 'activity' && accessToken && <ActivityDialog accessToken={accessToken} locale={locale}
+       onClose={() => setSessionsOpen(null)} onSessions={() => setSessionsOpen('browser')} />}
+diff --git a/server/src/pages/account/i18n.ts b/server/src/pages/account/i18n.ts
+index 8a9681ed8a894d9d2149e71bb63b299cdfcf0c15..b1913863eb51a8b8efeec5743a90cd2585928ae9 100644
+--- a/server/src/pages/account/i18n.ts
++++ b/server/src/pages/account/i18n.ts
+@@ -126,7 +126,11 @@ export const portalText = {
+     accountDeletedNotice: '账户已注销',
+     phoneUpdatedNotice: '手机号已更新',
+     reloginAfterChangeNotice: '修改成功，请重新登录',
+-    socialBindFailed: '社交账号绑定未完成或已被其他账号占用，请重新发起授权。',
++    linkErrors: {
++      failed: '绑定未完成。请检查当前绑定状态，再重新发起授权。',
++      provider: '未能确认第三方账号身份。请稍后重新绑定；如果仍然失败，请联系客服。',
++      cancelled: '授权已取消。需要绑定时，请重新发起授权。',
++    },
+     errors: {
+       SESSION_EXPIRED: '登录已过期，请重新登录。',
+       NETWORK_ERROR: '网络请求超时或失败，请重试。',
+@@ -358,7 +362,11 @@ export const portalText = {
+     accountDeletedNotice: 'Account deleted',
+     phoneUpdatedNotice: 'Phone number updated',
+     reloginAfterChangeNotice: 'Updated successfully, please sign in again',
+-    socialBindFailed: 'Social account linking failed or is already linked to another user.',
++    linkErrors: {
++      failed: 'Linking did not finish. Check your linked accounts before trying again.',
++      provider: 'We could not verify the provider account. Try linking again later or contact support if this continues.',
++      cancelled: 'Authorization cancelled. Start again when you are ready to link your account.',
++    },
+     errors: {
+       SESSION_EXPIRED: 'Session expired. Please sign in again.',
+       NETWORK_ERROR: 'Network request timed out or failed. Please retry.',
+diff --git a/server/src/services/accountSocial.ts b/server/src/services/accountSocial.ts
+index c2bca055226473b6a98d811b458b4b274313c73e..f42b91355e91b32dfc40eb27dc8f6ddc939ff3ce 100644
+--- a/server/src/services/accountSocial.ts
++++ b/server/src/services/accountSocial.ts
+@@ -77,8 +77,13 @@ export const start = async (c: Context<typeConfig.Context>) => {
+ }
+ 
+ async function providerJson(url: string, init: RequestInit): Promise<Record<string, unknown>> {
+-  const response = await fetch(url, { ...init, signal: AbortSignal.timeout(10000), redirect: 'error' })
+-  if (!response.ok) throw denied()
++  // workerd rejects redirect: 'error' before sending the request. Never forward
++  // the client secret, authorization code or bearer token to a redirect target.
++  const response = await fetch(url, { ...init, signal: AbortSignal.timeout(10000), redirect: 'manual' })
++  if (!response.ok) {
++    await response.body?.cancel()
++    throw denied()
++  }
+   const json = await response.json()
+   if (!json || typeof json !== 'object') throw denied()
+   return json as Record<string, unknown>
+@@ -118,7 +123,11 @@ export const callback = async (c: Context<typeConfig.Context>, name: identity.Pr
+     if (!browser || !state.startsWith(statePrefix) || c.req.queries('state')?.length !== 1) throw denied()
+     const request = await identity.consume(c.env.DB, state, name, await digest(browser))
+     // Consume atomically before any external exchange: duplicate/cancelled callbacks are not replayed.
+-    if (!request || !available(c, name) || c.req.query('error') || c.req.queries('code')?.length !== 1) throw denied()
++    if (!request || !available(c, name)) throw denied()
++    if (c.req.queries('error')) {
++      return c.redirect(c.req.query('error') === 'access_denied' ? '/account?link_result=cancelled' : '/account?link_result=provider')
++    }
++    if (c.req.queries('code')?.length !== 1) throw denied()
+     const code = c.req.query('code')
+     if (!code || code.length > 4096) throw denied()
+     await portalClient(c, request.clientId)
+@@ -130,7 +139,8 @@ export const callback = async (c: Context<typeConfig.Context>, name: identity.Pr
+       return raw
+     }
+     await getOwner()
+-    const external = await exchange(c, request, code)
++    const external = await exchange(c, request, code).catch(() => null)
++    if (!external) return c.redirect('/account?link_result=provider')
+     const owner = await getOwner()
+     await portalClient(c, request.clientId)
+     await identity.bind(c.env.DB, { provider: name, userId: request.userId, ...external }, owner.password!, request)

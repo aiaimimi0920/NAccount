@@ -265,6 +265,9 @@ def execute(value: dict, root: Path = ROOT, *, on_stage=lambda _stage, _writes: 
             post_witness = portal.expected_rows_after_cutover(settings, snapshot['witness'], database_query)
         on_stage('data-config', True)
         portal.configure(settings, database_query, preview=preview)
+        if not preview:
+            import loom_service
+            loom_service.configure(settings, database_query)
         if bootstrap:
             on_stage('admin-bootstrap', True)
             checks.append(admin_bootstrap.initialize(settings, generated, database_query))

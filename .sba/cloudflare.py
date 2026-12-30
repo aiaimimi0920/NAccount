@@ -130,6 +130,8 @@ def server_config(source: Path, settings: dict) -> dict:
     # NAccount's interactive login defaults. Respect explicit instance opt-outs.
     upstream['vars'].update(ALLOW_PASSKEY_ENROLLMENT=True, ENABLE_MFA_REMEMBER_DEVICE=True)
     upstream["vars"].update(settings.get("vars", {}))
+    import loom_service
+    loom_service.bindings(settings, upstream['vars'])
     for key in ('ALLOW_PASSKEY_ENROLLMENT', 'ENABLE_MFA_REMEMBER_DEVICE'):
         if type(upstream['vars'][key]) is not bool:
             raise StackError(f'{key} must be a boolean')
