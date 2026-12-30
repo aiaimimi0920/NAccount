@@ -1,0 +1,1065 @@
+From 32221f1918ed3e7c227ad2814692283410ddfc68 Mon Sep 17 00:00:00 2001
+From: aiaimimi0920 <153103332+aiaimimi0920@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 08:59:20 +0800
+Subject: [PATCH] feat(orch): add subject app directory, delegation tokens, and
+ Loom uplink assertions
+
+NAccount-Patch-Topic: loom-enrollment
+---
+ .../sqlite/0057_naccount_app_directory.sql    |  69 +++++
+ .../__tests__/normal/app-directory.test.ts    | 224 ++++++++++++++
+ server/src/configs/type.ts                    |   1 +
+ server/src/models/appDirectory.ts             | 273 ++++++++++++++++++
+ server/src/router.tsx                         |   5 +-
+ server/src/routes/appDirectory.ts             |  34 +++
+ server/src/services/accountProfile.ts         |   4 +
+ server/src/services/appDirectory.ts           | 258 +++++++++++++++++
+ server/src/services/jwt.ts                    |  16 +-
+ server/src/services/oauth.ts                  |  21 ++
+ 10 files changed, 901 insertions(+), 4 deletions(-)
+ create mode 100644 server/migrations/sqlite/0057_naccount_app_directory.sql
+ create mode 100644 server/src/__tests__/normal/app-directory.test.ts
+ create mode 100644 server/src/models/appDirectory.ts
+ create mode 100644 server/src/routes/appDirectory.ts
+ create mode 100644 server/src/services/appDirectory.ts
+
+diff --git a/server/migrations/sqlite/0057_naccount_app_directory.sql b/server/migrations/sqlite/0057_naccount_app_directory.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc7aceb369cb738650c616247a97553a3031c313
+--- /dev/null
++++ b/server/migrations/sqlite/0057_naccount_app_directory.sql
+@@ -0,0 +1,69 @@
++-- Grant offline_access to orchestrator-hub-spa so Orchestrator can refresh subject-scoped sessions.
++INSERT INTO app_scope(appId,scopeId)
++SELECT app.id,scope.id FROM app CROSS JOIN scope
++WHERE app.clientId='orchestrator-hub-spa' AND app.deletedAt IS NULL
++  AND scope.name='offline_access' AND scope.type='spa' AND scope.deletedAt IS NULL
++  AND NOT EXISTS (
++    SELECT 1 FROM app_scope existing
++    WHERE existing.appId=app.id AND existing.scopeId=scope.id AND existing.deletedAt IS NULL
++  );
++
++-- Deployment-owned first-party application directory metadata (no mutation of existing app rows).
++CREATE TABLE IF NOT EXISTS naccount_first_party_app (
++  appKey TEXT PRIMARY KEY,
++  clientId TEXT NOT NULL UNIQUE,
++  name TEXT NOT NULL,
++  homepageUrl TEXT NOT NULL,
++  apiBaseUrl TEXT NOT NULL,
++  audience TEXT NOT NULL,
++  delegationScopes TEXT NOT NULL DEFAULT '',
++  schedulable INTEGER NOT NULL DEFAULT 1,
++  createdAt INTEGER NOT NULL DEFAULT (CAST(unixepoch() * 1000 AS INTEGER))
++);
++
++INSERT OR IGNORE INTO naccount_first_party_app(appKey,clientId,name,homepageUrl,apiBaseUrl,audience,delegationScopes,schedulable) VALUES
++  ('orchestrator','orchestrator-hub-spa','Orchestrator','https://orch.yamiyu.com','https://orch.yamiyu.com','https://orch.yamiyu.com','',0),
++  ('easyemail','easyemail-web','EasyEmail','https://mail.aiaimimi.com','https://mail.aiaimimi.com','https://mail.aiaimimi.com','mailboxes:read messages:read messages:send mail-accounts:read mail-accounts:sync mail-accounts:send',1),
++  ('assetlibrary','assetlibrary-web','AssetLibrary','https://assetlibrary.aiaimimi.com','https://assetlibrary.aiaimimi.com','https://assetlibrary.aiaimimi.com','assets:read assets:write',1),
++  ('easysms','easysms-web','EasySMS','https://sms.yamiyu.com','https://sms.yamiyu.com','https://sms.yamiyu.com','sms:read',1),
++  ('loom','E2C4ea99CC5Fee924b9023D76986397f7593282D25AF979d727D26eaB09A0c10','Loom','http://127.0.0.1:8765','http://127.0.0.1:8765','https://orch.yamiyu.com','loom.bind',1);
++
++-- Per-subject login & binding directory for active first-party applications.
++CREATE TABLE IF NOT EXISTS naccount_user_app_binding (
++  userId INTEGER NOT NULL REFERENCES user(id) ON DELETE CASCADE,
++  appId INTEGER NOT NULL REFERENCES app(id) ON DELETE CASCADE,
++  clientId TEXT NOT NULL,
++  securityVersion INTEGER NOT NULL DEFAULT 0,
++  scopes TEXT NOT NULL DEFAULT '',
++  firstLoginAt INTEGER NOT NULL,
++  lastLoginAt INTEGER NOT NULL,
++  revokedAt INTEGER,
++  PRIMARY KEY (userId, appId)
++);
++
++CREATE INDEX IF NOT EXISTS idx_na_user_app_binding_active
++  ON naccount_user_app_binding(userId, securityVersion, lastLoginAt DESC)
++  WHERE revokedAt IS NULL;
++
++CREATE TRIGGER IF NOT EXISTS na_user_app_binding_deleted
++  AFTER UPDATE OF deletedAt ON user WHEN NEW.deletedAt IS NOT NULL BEGIN
++    DELETE FROM naccount_user_app_binding WHERE userId = OLD.id;
++  END;
++
++-- Backfill existing active consents and active OIDC browser registrations so already-signed-in apps appear immediately.
++INSERT OR IGNORE INTO naccount_user_app_binding(userId,appId,clientId,securityVersion,scopes,firstLoginAt,lastLoginAt,revokedAt)
++SELECT u.id, a.id, a.clientId, COALESCE(u.securityVersion, 0), COALESCE(c.scopes, ''),
++  CAST(unixepoch() * 1000 AS INTEGER), CAST(unixepoch() * 1000 AS INTEGER), NULL
++FROM user_app_consent c
++JOIN user u ON u.id = c.userId AND u.isActive = 1 AND u.deletedAt IS NULL
++JOIN app a ON a.id = c.appId AND a.isActive = 1 AND a.deletedAt IS NULL
++WHERE c.deletedAt IS NULL;
++
++INSERT OR IGNORE INTO naccount_user_app_binding(userId,appId,clientId,securityVersion,scopes,firstLoginAt,lastLoginAt,revokedAt)
++SELECT u.id, a.id, a.clientId, l.securityVersion, 'openid profile',
++  CAST(unixepoch() * 1000 AS INTEGER), CAST(unixepoch() * 1000 AS INTEGER), NULL
++FROM naccount_logout l
++JOIN user u ON u.id = l.userId AND u.isActive = 1 AND u.deletedAt IS NULL AND COALESCE(u.securityVersion, 0) = l.securityVersion
++JOIN app a ON a.clientId = l.clientId AND a.isActive = 1 AND a.deletedAt IS NULL
++WHERE l.revokedAt IS NULL
++GROUP BY u.id, a.id;
+diff --git a/server/src/__tests__/normal/app-directory.test.ts b/server/src/__tests__/normal/app-directory.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c27ecfbdcc4b7a1dbcca1dc228f2a25f8e13178c
+--- /dev/null
++++ b/server/src/__tests__/normal/app-directory.test.ts
+@@ -0,0 +1,224 @@
++import { generateKeyPairSync, createHash } from 'node:crypto'
++import { Context } from 'hono'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { migrate, mock } from 'tests/mock'
++import { adapterConfig, typeConfig } from 'configs'
++import { jwtService } from 'services'
++import * as appDirectoryModel from 'models/appDirectory'
++import app from 'index'
++
++const rsa = generateKeyPairSync('rsa', {
++  modulusLength: 2048,
++  publicKeyEncoding: { type: 'spki', format: 'pem' },
++  privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
++})
++const issuer = 'https://auth.aiaimimi.com'
++const orchOrigin = 'https://orch.yamiyu.com'
++
++describe('NAccount subject app directory, delegation tokens, and Loom uplink assertions', () => {
++  let db: Awaited<ReturnType<typeof migrate>>
++  let env: typeConfig.Bindings
++
++  beforeEach(async () => {
++    vi.stubEnv('AUTH_SERVER_URL', issuer)
++    db = await migrate()
++    db.exec(`
++      INSERT INTO user(authId,email,otpSecret) VALUES
++        ('owner-a','a@example.test',''),
++        ('owner-b','b@example.test','');
++      INSERT INTO app(name,type,clientId,secret,redirectUris,homepageUrl) VALUES
++        ('EasyEmail Web','spa','easyemail-web','','https://mail.aiaimimi.com/auth/callback','https://mail.aiaimimi.com'),
++        ('Loom Desktop','spa','loom-fixture','','http://127.0.0.1:8765/callback','http://127.0.0.1:8765');
++      INSERT INTO app_scope(appId,scopeId)
++        SELECT a.id,s.id FROM app a CROSS JOIN scope s
++        WHERE (a.clientId='easyemail-web' AND s.name IN ('openid','profile'))
++           OR (a.clientId='loom-fixture' AND s.name IN ('openid','profile','loom.bind'));
++      INSERT INTO user_app_consent(userId,appId,scopes)
++        SELECT u.id,a.id,'["openid","profile","loom.bind"]'
++        FROM user u CROSS JOIN app a
++        WHERE a.clientId IN ('orchestrator-hub-spa','easyemail-web','loom-fixture');
++    `)
++    const mocked = mock(db)
++    env = {
++      ...process.env,
++      ...mocked,
++      AUTH_SERVER_URL: issuer,
++      NACCOUNT_LOOM_CLIENT_ID: 'loom-fixture',
++      NACCOUNT_ORCH_SPA_CLIENT_ID: 'orchestrator-hub-spa',
++      NACCOUNT_ORCH_ORIGIN: orchOrigin,
++      NACCOUNT_PORTAL_CLIENT_ID: 'naccount-user-portal',
++      ENABLE_USER_APP_CONSENT: true,
++      PG_CONNECTION_STRING: '',
++      KV: {
++        ...mocked.KV,
++        get: async (key: string) => {
++          if (key === adapterConfig.BaseKVKey.JwtPublicSecret) return rsa.publicKey
++          if (key === adapterConfig.BaseKVKey.JwtPrivateSecret) return rsa.privateKey
++          return null
++        },
++      },
++    } as unknown as typeConfig.Bindings
++  })
++
++  afterEach(async () => {
++    await db.close()
++    vi.unstubAllEnvs()
++    vi.restoreAllMocks()
++  })
++
++  const mintUserToken = (overrides: Record<string, unknown> = {}) => {
++    const now = Math.floor(Date.now() / 1000)
++    return jwtService.signWithKid(new Context(new Request(issuer), { env }), {
++      sub: 'owner-a',
++      azp: 'orchestrator-hub-spa',
++      iss: issuer,
++      scope: 'openid profile offline_access',
++      tokenType: 'user',
++      securityVersion: 0,
++      iat: now,
++      exp: now + 300,
++      ...overrides,
++    })
++  }
++
++  it('lists same-subject bound first-party apps and mints audience-pinned delegation JWTs isolated from NAccount', async () => {
++    const ownerA = await env.DB.prepare('SELECT id FROM user WHERE authId=$1').bind('owner-a').first<{ id: number }>()
++    const ownerB = await env.DB.prepare('SELECT id FROM user WHERE authId=$1').bind('owner-b').first<{ id: number }>()
++    await appDirectoryModel.recordUserAppLogin(env.DB, ownerA!.id, 'easyemail-web', 0, 'openid profile')
++
++    const tokenA = await mintUserToken({ sub: 'owner-a' })
++    const tokenB = await mintUserToken({ sub: 'owner-b' })
++
++    const dirA = await app.request('/api/orch/v1/directory', {
++      headers: { Authorization: `Bearer ${tokenA}` },
++    }, env)
++    expect(dirA.status).toBe(200)
++    const bodyA = await dirA.json() as any
++    expect(bodyA.protocol).toBe('naccount.directory.v1')
++    expect(bodyA.sub).toBe('owner-a')
++    expect(bodyA.apps.map((item: any) => item.appKey)).toContain('easyemail')
++
++    const dirB = await app.request('/api/orch/v1/directory', {
++      headers: { Authorization: `Bearer ${tokenB}` },
++    }, env)
++    expect(dirB.status).toBe(200)
++    const bodyB = await dirB.json() as any
++    expect(bodyB.apps.map((item: any) => item.appKey)).not.toContain('easyemail')
++    expect(ownerB!.id).not.toBe(ownerA!.id)
++
++    // Owner B cannot mint a delegation token for EasyEmail when Owner B has not logged into EasyEmail.
++    const deniedB = await app.request('/api/orch/v1/delegations/token', {
++      method: 'POST',
++      headers: { Authorization: `Bearer ${tokenB}`, 'Content-Type': 'application/json' },
++      body: JSON.stringify({ targetApp: 'easyemail' }),
++    }, env)
++    expect(deniedB.status).toBe(404)
++
++    // Owner A can mint a short-lived delegation token for EasyEmail.
++    const delRes = await app.request('/api/orch/v1/delegations/token', {
++      method: 'POST',
++      headers: { Authorization: `Bearer ${tokenA}`, 'Content-Type': 'application/json' },
++      body: JSON.stringify({ targetApp: 'easyemail' }),
++    }, env)
++    expect(delRes.status).toBe(200)
++    const delBody = await delRes.json() as any
++    expect(delBody.protocol).toBe('naccount.delegation.v1')
++    expect(delBody.audience).toBe('https://mail.aiaimimi.com')
++    expect(delBody.apiBaseUrl).toBe('https://mail.aiaimimi.com')
++    expect(delBody.scope).toContain('messages:send')
++    expect(delBody.scope).toContain('mail-accounts:send')
++
++    const [hB64, pB64] = String(delBody.accessToken).split('.')
++    const header = JSON.parse(Buffer.from(hB64, 'base64url').toString('utf8'))
++    const payload = JSON.parse(Buffer.from(pB64, 'base64url').toString('utf8'))
++    expect(header.typ).toBe('naccount-delegation+jwt')
++    expect(payload.sub).toBe('owner-a')
++    expect(payload.aud).toBe('https://mail.aiaimimi.com')
++    expect(payload.tokenType).toBe('delegation')
++    expect(payload.act).toEqual({ sub: 'orchestrator-hub-spa' })
++
++    // Replaying the delegation JWT against NAccount itself must fail with 401.
++    for (const path of ['/oauth2/v1/userinfo', '/api/orch/v1/directory', '/account/api/profile']) {
++      const replay = await app.request(path, {
++        headers: { Authorization: `Bearer ${delBody.accessToken}` },
++      }, env)
++      expect(replay.status).toBe(401)
++    }
++
++    // Bumping securityVersion immediately invalidates old bindings.
++    db.exec("UPDATE user SET securityVersion = 1 WHERE authId = 'owner-a'")
++    const tokenAEpoch1 = await mintUserToken({ sub: 'owner-a', securityVersion: 1 })
++    const afterEpochBump = await app.request('/api/orch/v1/delegations/token', {
++      method: 'POST',
++      headers: { Authorization: `Bearer ${tokenAEpoch1}`, 'Content-Type': 'application/json' },
++      body: JSON.stringify({ targetApp: 'easyemail' }),
++    }, env)
++    expect(afterEpochBump.status).toBe(404)
++  })
++
++  it('mints verifiable Loom uplink assertions with Ed25519 proof and lists active Looms in the same-subject directory', async () => {
++    const loomToken = await mintUserToken({
++      sub: 'owner-a',
++      azp: 'loom-fixture',
++      scope: 'openid profile loom.bind',
++    })
++    const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']) as CryptoKeyPair
++    const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', keyPair.publicKey))
++    const publicKey = Buffer.from(rawPub).toString('base64')
++    const loomId = 'loom-' + createHash('sha256').update(rawPub).digest('hex')
++    const label = 'Main Workstation Loom'
++    const timestamp = Date.now()
++    const nonce = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')
++    const msg = ['loom.uplink.v1', 'connect', issuer, 'loom-fixture', 'owner-a', publicKey, label, orchOrigin, timestamp, nonce]
++    const signature = Buffer.from(await crypto.subtle.sign(
++      'Ed25519',
++      keyPair.privateKey,
++      new TextEncoder().encode(JSON.stringify(msg)),
++    )).toString('base64')
++
++    const res = await app.request('/api/orch/v1/loom-uplink', {
++      method: 'POST',
++      headers: { Authorization: `Bearer ${loomToken}`, 'Content-Type': 'application/json' },
++      body: JSON.stringify({ publicKey, label, audience: orchOrigin, proof: { timestamp, nonce, signature } }),
++    }, env)
++    expect(res.status, await res.clone().text()).toBe(201)
++    const issued = await res.json() as any
++    expect(issued).toMatchObject({
++      protocol: 'loom.uplink.v1',
++      loomId,
++      audience: orchOrigin,
++      connectEndpoint: `${orchOrigin}/v1/loom/connect`,
++      bindingVersion: 1,
++      enrollmentGeneration: 1,
++    })
++
++    // Exact replay with same timestamp is rejected.
++    const replayProof = await app.request('/api/orch/v1/loom-uplink', {
++      method: 'POST',
++      headers: { Authorization: `Bearer ${loomToken}`, 'Content-Type': 'application/json' },
++      body: JSON.stringify({ publicKey, label, audience: orchOrigin, proof: { timestamp, nonce, signature } }),
++    }, env)
++    expect(replayProof.status).toBe(409)
++
++    // Replaying loom-uplink+jwt against NAccount endpoints must fail with 401.
++    const replayAuth = await app.request('/api/loom/v1/bindings', {
++      headers: { Authorization: `Bearer ${issued.assertion}` },
++    }, env)
++    expect(replayAuth.status).toBe(401)
++
++    // Orchestrator directory for owner-a now surfaces the active Loom binding.
++    const orchToken = await mintUserToken({ sub: 'owner-a' })
++    const dirRes = await app.request('/api/orch/v1/directory', {
++      headers: { Authorization: `Bearer ${orchToken}` },
++    }, env)
++    const dirBody = await dirRes.json() as any
++    expect(dirBody.looms).toEqual([
++      expect.objectContaining({
++        loomId,
++        label,
++        bindingVersion: 1,
++        enrollmentGeneration: 1,
++      }),
++    ])
++  })
++})
+diff --git a/server/src/configs/type.ts b/server/src/configs/type.ts
+index 02acfb34c498d8e0f1786ac0025e7c9804cb9345..6021f5f29ba53ba18df6e74b58e6ed03d0d574d3 100644
+--- a/server/src/configs/type.ts
++++ b/server/src/configs/type.ts
+@@ -53,6 +53,7 @@ export type Bindings = {
+   NACCOUNT_PUBLIC_APP_IDS?: string[];
+   NACCOUNT_LOOM_CLIENT_ID?: string;
+   NACCOUNT_ORCH_CLIENT_ID?: string;
++  NACCOUNT_ORCH_SPA_CLIENT_ID?: string;
+   NACCOUNT_ORCH_ORIGIN?: string;
+   NACCOUNT_ALLOW_LOOPBACK_LOOM?: string | boolean;
+   GOOGLE_AUTH_CLIENT_SECRET?: string;
+diff --git a/server/src/models/appDirectory.ts b/server/src/models/appDirectory.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc330a5b3147441735bb11eeef97bcca42feaa81
+--- /dev/null
++++ b/server/src/models/appDirectory.ts
+@@ -0,0 +1,273 @@
++import * as loomStore from './loomBinding'
++
++export interface BoundFirstPartyApp {
++  appKey: string
++  clientId: string
++  name: string
++  homepageUrl: string
++  apiBaseUrl: string
++  audience: string
++  delegationScopes: string[]
++  schedulable: boolean
++  lastLoginAt: number
++}
++
++interface RawBoundAppRow {
++  appId: number
++  clientId: string
++  appName: string
++  appHomepageUrl: string | null
++  redirectUris: string | null
++  lastLoginAt: number
++  fpKey: string | null
++  fpName: string | null
++  fpHomepageUrl: string | null
++  fpApiBaseUrl: string | null
++  fpAudience: string | null
++  fpDelegationScopes: string | null
++  fpSchedulable: number | null
++}
++
++const KNOWN_ORIGIN_PROFILES: Record<string, { appKey: string; name: string; scopes: string }> = {
++  'https://mail.aiaimimi.com': {
++    appKey: 'easyemail',
++    name: 'EasyEmail',
++    scopes: 'mailboxes:read messages:read messages:send mail-accounts:read mail-accounts:sync mail-accounts:send',
++  },
++  'https://assetlibrary.aiaimimi.com': {
++    appKey: 'assetlibrary',
++    name: 'AssetLibrary',
++    scopes: 'assets:read assets:write',
++  },
++  'https://sms.yamiyu.com': {
++    appKey: 'easysms',
++    name: 'EasySMS',
++    scopes: 'sms:read',
++  },
++  'https://orch.yamiyu.com': {
++    appKey: 'orchestrator',
++    name: 'Orchestrator',
++    scopes: '',
++  },
++}
++
++const parseTrustedOrigin = (candidate: string | null | undefined, allowLoopback: boolean): string | null => {
++  if (!candidate) return null
++  for (const part of candidate.split(',')) {
++    const trimmed = part.trim()
++    if (!trimmed) continue
++    try {
++      const parsed = new URL(trimmed)
++      if (parsed.username || parsed.password) continue
++      if (parsed.protocol === 'https:' && (
++        parsed.hostname === 'aiaimimi.com' ||
++        parsed.hostname.endsWith('.aiaimimi.com') ||
++        parsed.hostname === 'yamiyu.com' ||
++        parsed.hostname.endsWith('.yamiyu.com')
++      )) {
++        return parsed.origin
++      }
++      if (allowLoopback && parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
++        return parsed.origin
++      }
++    } catch { /* Ignore non-URL entries. */ }
++  }
++  return null
++}
++
++const splitScopes = (raw: string | null | undefined): string[] =>
++  (raw ?? '').split(/\s+/).map((item) => item.trim()).filter(Boolean)
++
++const normalizeRow = (row: RawBoundAppRow, portalClientId: string, orchClientId: string, allowLoopback: boolean): BoundFirstPartyApp | null => {
++  if (row.clientId === portalClientId) return null
++  if (row.fpKey) {
++    return {
++      appKey: row.fpKey,
++      clientId: row.clientId,
++      name: row.fpName || row.appName,
++      homepageUrl: row.fpHomepageUrl || '',
++      apiBaseUrl: row.fpApiBaseUrl || '',
++      audience: row.fpAudience || '',
++      delegationScopes: splitScopes(row.fpDelegationScopes),
++      schedulable: row.fpSchedulable === 1 && row.clientId !== orchClientId,
++      lastLoginAt: row.lastLoginAt,
++    }
++  }
++  const inferredOrigin = parseTrustedOrigin(row.appHomepageUrl, allowLoopback) ?? parseTrustedOrigin(row.redirectUris, allowLoopback)
++  if (!inferredOrigin) return null
++  const known = KNOWN_ORIGIN_PROFILES[inferredOrigin]
++  const lowered = `${row.clientId} ${row.appName}`.toLowerCase()
++  const isEasyEmail = known?.appKey === 'easyemail' || lowered.includes('easyemail') || lowered.includes('neuromail')
++  const appKey = known?.appKey ?? (isEasyEmail ? 'easyemail' : row.clientId.toLowerCase().replace(/[^a-z0-9_-]+/g, '-'))
++  const defaultScopes = known?.scopes ?? (isEasyEmail
++    ? 'mailboxes:read messages:read messages:send mail-accounts:read mail-accounts:sync mail-accounts:send'
++    : '')
++  const schedulable = appKey !== 'orchestrator' && row.clientId !== orchClientId && defaultScopes.length > 0
++  return {
++    appKey,
++    clientId: row.clientId,
++    name: known?.name ?? row.appName,
++    homepageUrl: inferredOrigin,
++    apiBaseUrl: inferredOrigin,
++    audience: inferredOrigin,
++    delegationScopes: splitScopes(defaultScopes),
++    schedulable,
++    lastLoginAt: row.lastLoginAt,
++  }
++}
++
++export const recordUserAppLogin = async (
++  db: D1Database,
++  userId: number,
++  clientId: string,
++  securityVersion: number,
++  scopes: string,
++  nowMs = Date.now(),
++) => {
++  try {
++    await db.prepare(`
++      INSERT INTO naccount_user_app_binding(userId, appId, clientId, securityVersion, scopes, firstLoginAt, lastLoginAt, revokedAt)
++      SELECT ?, a.id, a.clientId, ?, ?, ?, ?, NULL
++      FROM app a
++      WHERE a.clientId = ? AND a.isActive <> 0 AND a.deletedAt IS NULL
++      ON CONFLICT(userId, appId) DO UPDATE SET
++        clientId = excluded.clientId,
++        securityVersion = excluded.securityVersion,
++        scopes = excluded.scopes,
++        lastLoginAt = excluded.lastLoginAt,
++        revokedAt = NULL
++    `).bind(userId, securityVersion, scopes, nowMs, nowMs, clientId).run()
++  } catch {
++    // Gracefully skip in isolated test fixtures that omit custom SQLite tables.
++  }
++}
++
++export const revokeUserAppBinding = async (
++  db: D1Database,
++  userId: number,
++  appId: number,
++  nowMs = Date.now(),
++) => {
++  try {
++    await db.prepare(`
++      UPDATE naccount_user_app_binding
++      SET revokedAt = ?
++      WHERE userId = ? AND appId = ? AND revokedAt IS NULL
++    `).bind(nowMs, userId, appId).run()
++  } catch { /* Optional in minimal fixtures. */ }
++}
++
++export const listUserFirstPartyApps = async (
++  db: D1Database,
++  userId: number,
++  securityVersion: number,
++  portalClientId: string,
++  orchClientId: string,
++  consentRequired: boolean,
++  allowLoopback: boolean,
++): Promise<BoundFirstPartyApp[]> => {
++  const { results } = await db.prepare(`
++    SELECT
++      a.id AS appId,
++      a.clientId AS clientId,
++      a.name AS appName,
++      a.homepageUrl AS appHomepageUrl,
++      a.redirectUris AS redirectUris,
++      b.lastLoginAt AS lastLoginAt,
++      fp.appKey AS fpKey,
++      fp.name AS fpName,
++      fp.homepageUrl AS fpHomepageUrl,
++      fp.apiBaseUrl AS fpApiBaseUrl,
++      fp.audience AS fpAudience,
++      fp.delegationScopes AS fpDelegationScopes,
++      fp.schedulable AS fpSchedulable
++    FROM naccount_user_app_binding b
++    JOIN user u ON u.id = b.userId AND u.isActive = 1 AND u.deletedAt IS NULL
++    JOIN app a ON a.id = b.appId AND a.isActive <> 0 AND a.deletedAt IS NULL AND a.type = 'spa'
++    LEFT JOIN naccount_first_party_app fp ON fp.clientId = a.clientId
++    WHERE b.userId = ?
++      AND b.revokedAt IS NULL
++      AND b.securityVersion = ?
++      AND COALESCE(u.securityVersion, 0) = ?
++      AND (? = 0 OR EXISTS (
++        SELECT 1 FROM user_app_consent c
++        WHERE c.userId = b.userId AND c.appId = b.appId AND c.deletedAt IS NULL
++      ))
++    ORDER BY b.lastLoginAt DESC, a.id ASC
++  `).bind(userId, securityVersion, securityVersion, Number(consentRequired)).all<RawBoundAppRow>()
++
++  const seenKeys = new Set<string>()
++  const out: BoundFirstPartyApp[] = []
++  for (const row of results) {
++    const normalized = normalizeRow(row, portalClientId, orchClientId, allowLoopback)
++    if (!normalized || seenKeys.has(normalized.appKey)) continue
++    seenKeys.add(normalized.appKey)
++    out.push(normalized)
++  }
++  return out
++}
++
++export const listUserActiveLooms = async (db: D1Database, userId: number) => {
++  const bindings = await loomStore.list(db, userId)
++  return bindings
++    .filter((item) => item.status === 'active')
++    .map((item) => ({
++      loomId: item.loomId,
++      label: item.label,
++      publicKey: item.publicKey,
++      bindingVersion: item.bindingVersion,
++      enrollmentGeneration: item.enrollmentGeneration,
++      createdAt: item.createdAt,
++      lastProofAt: item.lastProofAt,
++    }))
++}
++
++export const issueDirectLoomUplink = async (
++  db: D1Database,
++  owner: loomStore.Owner,
++  loomId: string,
++  publicKey: string,
++  label: string,
++  proofTimestamp: number,
++  audience: string,
++) => {
++  const created = await loomStore.create(db, owner, loomId, publicKey, label)
++  const existing = created ?? await loomStore.get(db, loomId)
++  if (!existing || existing.userId !== owner.userId || existing.clientId !== owner.clientId) {
++    return { status: 'denied' as const, binding: null }
++  }
++  if (existing.status !== 'active') {
++    return { status: 'revoked' as const, binding: null }
++  }
++  const now = Date.now()
++  const updated = await db.prepare(`
++    UPDATE naccount_loom_binding
++    SET label = ?,
++        grantSecurityVersion = ?,
++        grantAudience = ?,
++        consumedAt = ?,
++        lastProofAt = ?,
++        enrollmentGeneration = enrollmentGeneration + 1
++    WHERE loomId = ?
++      AND userId = ?
++      AND clientId = ?
++      AND bindingVersion = ?
++      AND status = 'active'
++      AND lastProofAt < ?
++    RETURNING *
++  `).bind(
++    label,
++    owner.version,
++    audience,
++    now,
++    proofTimestamp,
++    loomId,
++    owner.userId,
++    owner.clientId,
++    existing.bindingVersion,
++    proofTimestamp,
++  ).first<loomStore.Binding>()
++
++  if (!updated) return { status: 'conflict' as const, binding: null }
++  return { status: 'ok' as const, binding: updated }
++}
+diff --git a/server/src/router.tsx b/server/src/router.tsx
+index dc2ca360bf24c9c3412ba143d343b0cad8e123a9..92bf8057a2b85d5413f75286a7dfe1bd3fc8fd79 100644
+--- a/server/src/router.tsx
++++ b/server/src/router.tsx
+@@ -14,6 +14,7 @@ import { loggerUtil } from 'utils'
+ import accountRoute from 'routes/account'
+ import loomEnrollmentRoute from 'routes/loomEnrollment'
+ import hostedVaultRoute from 'routes/hostedVault'
++import appDirectoryRoute from 'routes/appDirectory'
+ import { timed } from 'utils/timing'
+ import { afterMutation } from 'services/backchannelLogout'
+ 
+@@ -29,7 +30,8 @@ export const loadRouters = (app: Hono<typeConfig.Context>) => {
+         LOG_LEVEL: logLevel, ENVIRONMENT: environment,
+       } = env(c)
+       const sensitiveCallback = c.req.path.startsWith('/account') || c.req.path.startsWith('/api/loom/') ||
+-        c.req.path.startsWith('/api/vault/') || c.req.path === routeConfig.IdentityRoute.AuthorizeGitHub
++        c.req.path.startsWith('/api/vault/') || c.req.path.startsWith('/api/orch/') ||
++        c.req.path === routeConfig.IdentityRoute.AuthorizeGitHub
+       if (!sensitiveCallback && (logLevel === loggerUtil.LoggerLevel.Info || environment === variableConfig.DefaultEnvironment.Development)) {
+         const loggerMiddleware = logger(loggerUtil.customLogger)
+         return loggerMiddleware(
+@@ -121,6 +123,7 @@ export const loadRouters = (app: Hono<typeConfig.Context>) => {
+   app.route('/', accountRoute)
+   app.route('/', loomEnrollmentRoute)
+   app.route('/', hostedVaultRoute)
++  app.route('/', appDirectoryRoute)
+ 
+   return app
+ }
+diff --git a/server/src/routes/appDirectory.ts b/server/src/routes/appDirectory.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d50518f0e08b3b12fb8ebe5427c837d014e2ee57
+--- /dev/null
++++ b/server/src/routes/appDirectory.ts
+@@ -0,0 +1,34 @@
++import { Hono } from 'hono'
++import { bodyLimit } from 'hono/body-limit'
++import { HTTPException } from 'hono/http-exception'
++import { typeConfig } from 'configs'
++import { authMiddleware } from 'middlewares'
++import * as service from 'services/appDirectory'
++
++const routes = new Hono<typeConfig.Context>()
++
++routes.onError((error, c) => {
++  const status = error instanceof HTTPException ? error.status : error instanceof SyntaxError ? 400 : 500
++  const code = error instanceof HTTPException && /^ORCH_[A-Z_]+$/.test(error.message)
++    ? error.message
++    : status === 401 ? 'ORCH_AUTH_REQUIRED' : 'ORCH_REQUEST_FAILED'
++  return c.json({ error: code }, status)
++})
++
++routes.use('/api/orch/v1/*', async (c, next) => {
++  c.header('Cache-Control', 'no-store')
++  c.header('Referrer-Policy', 'no-referrer')
++  c.header('X-Content-Type-Options', 'nosniff')
++  await next()
++})
++
++routes.use('/api/orch/v1/*', bodyLimit({
++  maxSize: 8192,
++  onError: (c) => c.json({ error: 'ORCH_REQUEST_TOO_LARGE' }, 413),
++}))
++
++routes.get('/api/orch/v1/directory', authMiddleware.spa, service.directory)
++routes.post('/api/orch/v1/delegations/token', authMiddleware.spa, service.mintDelegationToken)
++routes.post('/api/orch/v1/loom-uplink', authMiddleware.spa, service.mintLoomUplinkAssertion)
++
++export default routes
+diff --git a/server/src/services/accountProfile.ts b/server/src/services/accountProfile.ts
+index f58c33bc4edb8755b20b33e9684a41dd5819e62b..e82ed935d8de29bc89dc54d1d93d7063eb7044ae 100644
+--- a/server/src/services/accountProfile.ts
++++ b/server/src/services/accountProfile.ts
+@@ -8,6 +8,7 @@ import { timeUtil } from 'utils'
+ import { revokeAccountSessions } from './accountEpoch'
+ import * as browserSession from './browserSession'
+ import { actor, actorWithApp, readStatus } from './accountSocial'
++import * as appDirectoryModel from 'models/appDirectory'
+ 
+ interface Card { nickname: string; signature: string; phone: string | null; avatar?: string }
+ const denied = () => new errorConfig.Forbidden('NACCOUNT_PROFILE_REQUEST_DENIED')
+@@ -139,6 +140,9 @@ export const revokeConsent = async (c: Context<typeConfig.Context>) => {
+   const app = await appModel.getByClientId(c.env.DB, clientId)
+   if (!app || app.type !== ClientType.SPA) throw denied()
+   await userAppConsentModel.removeByUserAndApp(c.env.DB, user.id, app.id)
++  if (!c.env.PG_CONNECTION_STRING) {
++    await appDirectoryModel.revokeUserAppBinding(c.env.DB, user.id, app.id)
++  }
+   const prefix = `${adapterConfig.BaseKVKey.RefreshToken}-${user.id}.`
+   const { keys } = await c.env.KV.list({ prefix })
+   await Promise.all(keys.map(async (entry) => {
+diff --git a/server/src/services/appDirectory.ts b/server/src/services/appDirectory.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c09dc8d995ba43cb6720b6670ae8690aa317c8da
+--- /dev/null
++++ b/server/src/services/appDirectory.ts
+@@ -0,0 +1,258 @@
++import { Context } from 'hono'
++import { HTTPException } from 'hono/http-exception'
++import { typeConfig } from 'configs'
++import { userModel } from 'models'
++import { jwtService } from 'services'
++import { DEFAULT_LOOM_CLIENT_ID } from './hostedVaultCrypto'
++import * as store from 'models/appDirectory'
++import * as loomStore from 'models/loomBinding'
++import * as wire from './loomEnrollmentProof'
++
++type Ctx = Context<typeConfig.Context>
++
++const DEFAULT_ORCH_SPA_CLIENT_ID = 'orchestrator-hub-spa'
++const DEFAULT_ORCH_ORIGIN = 'https://orch.yamiyu.com'
++const DEFAULT_PORTAL_CLIENT_ID = 'naccount-user-portal'
++const DELEGATION_TTL_SECS = 120
++
++const fail = (status: 400 | 401 | 403 | 404 | 409 | 503, code: string) =>
++  new HTTPException(status, { message: code })
++
++const isAllowedOrigin = (raw: string, allowLoopback: boolean): boolean => {
++  try {
++    const parsed = new URL(raw)
++    if (parsed.origin !== raw) return false
++    if (parsed.protocol === 'https:') return true
++    return allowLoopback && parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
++  } catch {
++    return false
++  }
++}
++
++function runtimeConfig(env: typeConfig.Bindings) {
++  if (env.PG_CONNECTION_STRING) throw fail(503, 'ORCH_STORAGE_UNSUPPORTED')
++  const allowLoopback = env.NACCOUNT_ALLOW_LOOPBACK_LOOM === '1' || env.NACCOUNT_ALLOW_LOOPBACK_LOOM === true
++  const issuer = env.AUTH_SERVER_URL
++  const orchClientId = env.NACCOUNT_ORCH_SPA_CLIENT_ID || DEFAULT_ORCH_SPA_CLIENT_ID
++  const loomClientId = env.NACCOUNT_LOOM_CLIENT_ID || DEFAULT_LOOM_CLIENT_ID
++  const orchOrigin = env.NACCOUNT_ORCH_ORIGIN || DEFAULT_ORCH_ORIGIN
++  const portalClientId = env.NACCOUNT_PORTAL_CLIENT_ID || DEFAULT_PORTAL_CLIENT_ID
++  if (!issuer || !isAllowedOrigin(issuer, allowLoopback) || !isAllowedOrigin(orchOrigin, allowLoopback)) {
++    throw fail(503, 'ORCH_NOT_CONFIGURED')
++  }
++  return {
++    issuer,
++    orchClientId,
++    loomClientId,
++    orchOrigin,
++    portalClientId,
++    consent: !!env.ENABLE_USER_APP_CONSENT,
++    allowLoopback,
++  }
++}
++
++async function requireOrchUser(c: Ctx) {
++  const cfg = runtimeConfig(c.env)
++  const token = c.get('access_token_body')
++  if (!token || token.tokenType !== 'user' || token.impersonatedBy || token.azp !== cfg.orchClientId) {
++    throw fail(403, 'ORCH_ACTOR_DENIED')
++  }
++  const verified = c.get('verified_access_user')
++  const user = verified?.user ?? await userModel.getByAuthId(c.env.DB, token.sub)
++  if (!user || !user.isActive || user.deletedAt || (user.securityVersion ?? 0) !== (token.securityVersion ?? 0)) {
++    throw fail(403, 'ORCH_ACTOR_DENIED')
++  }
++  // Ensure the Orchestrator SPA itself stays recorded in the subject binding table.
++  await store.recordUserAppLogin(c.env.DB, user.id, cfg.orchClientId, user.securityVersion ?? 0, token.scope)
++  return { cfg, user, token }
++}
++
++export async function directory(c: Ctx) {
++  const { cfg, user } = await requireOrchUser(c)
++  const [apps, looms] = await Promise.all([
++    store.listUserFirstPartyApps(
++      c.env.DB,
++      user.id,
++      user.securityVersion ?? 0,
++      cfg.portalClientId,
++      cfg.orchClientId,
++      cfg.consent,
++      cfg.allowLoopback,
++    ),
++    store.listUserActiveLooms(c.env.DB, user.id),
++  ])
++  return c.json({
++    protocol: 'naccount.directory.v1',
++    issuer: cfg.issuer,
++    sub: user.authId,
++    checkedAtMs: Date.now(),
++    apps,
++    looms,
++  })
++}
++
++export async function mintDelegationToken(c: Ctx) {
++  const { cfg, user } = await requireOrchUser(c)
++  const raw = await c.req.json()
++  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw fail(400, 'ORCH_INPUT_INVALID')
++  const body = raw as Record<string, unknown>
++  if (Object.keys(body).some((k) => k !== 'targetApp' && k !== 'scopes')) throw fail(400, 'ORCH_INPUT_INVALID')
++  const targetKey = typeof body.targetApp === 'string' ? body.targetApp.trim() : ''
++  if (!targetKey || targetKey.length > 160) throw fail(400, 'ORCH_INPUT_INVALID')
++
++  let requestedScopes: string[] | null = null
++  if (body.scopes !== undefined) {
++    if (!Array.isArray(body.scopes) || body.scopes.length === 0 || body.scopes.length > 32 ||
++        body.scopes.some((s) => typeof s !== 'string' || !/^[a-z0-9:._-]{1,80}$/i.test(s))) {
++      throw fail(400, 'ORCH_INPUT_INVALID')
++    }
++    requestedScopes = Array.from(new Set(body.scopes as string[]))
++  }
++
++  const apps = await store.listUserFirstPartyApps(
++    c.env.DB,
++    user.id,
++    user.securityVersion ?? 0,
++    cfg.portalClientId,
++    cfg.orchClientId,
++    cfg.consent,
++    cfg.allowLoopback,
++  )
++  const target = apps.find((item) => item.appKey === targetKey || item.clientId === targetKey)
++  if (!target) throw fail(404, 'ORCH_TARGET_APP_NOT_BOUND')
++  if (!target.schedulable || !target.audience || !target.apiBaseUrl || target.delegationScopes.length === 0) {
++    throw fail(403, 'ORCH_TARGET_APP_NOT_SCHEDULABLE')
++  }
++
++  const allowedSet = new Set(target.delegationScopes)
++  const granted = requestedScopes
++    ? requestedScopes.filter((s) => allowedSet.has(s))
++    : target.delegationScopes
++  if (granted.length === 0 || (requestedScopes && granted.length !== requestedScopes.length)) {
++    throw fail(403, 'ORCH_SCOPE_DENIED')
++  }
++
++  const iat = Math.floor(Date.now() / 1000)
++  const exp = iat + DELEGATION_TTL_SECS
++  const scope = granted.join(' ')
++  const jwt = await jwtService.signWithKid(c, {
++    iss: cfg.issuer,
++    sub: user.authId,
++    aud: target.audience,
++    azp: cfg.orchClientId,
++    client_id: target.clientId,
++    appKey: target.appKey,
++    tokenType: 'delegation',
++    act: { sub: cfg.orchClientId },
++    scope,
++    securityVersion: user.securityVersion ?? 0,
++    jti: crypto.randomUUID(),
++    iat,
++    nbf: iat,
++    exp,
++  }, 'naccount-delegation+jwt')
++
++  return c.json({
++    protocol: 'naccount.delegation.v1',
++    accessToken: jwt,
++    tokenType: 'Bearer',
++    expiresIn: DELEGATION_TTL_SECS,
++    expiresAt: exp * 1000,
++    appKey: target.appKey,
++    clientId: target.clientId,
++    audience: target.audience,
++    apiBaseUrl: target.apiBaseUrl,
++    scope,
++  })
++}
++
++export async function mintLoomUplinkAssertion(c: Ctx) {
++  const cfg = runtimeConfig(c.env)
++  const token = c.get('access_token_body')
++  if (!token || token.tokenType !== 'user' || token.impersonatedBy || token.azp !== cfg.loomClientId ||
++      !token.scope.split(' ').includes(wire.bindScope)) {
++    throw fail(403, 'ORCH_LOOM_DENIED')
++  }
++  const verified = c.get('verified_access_user')
++  const user = verified?.user ?? await userModel.getByAuthId(c.env.DB, token.sub)
++  if (!user) throw fail(403, 'ORCH_LOOM_DENIED')
++
++  const owner: loomStore.Owner = {
++    userId: user.id,
++    version: token.securityVersion ?? 0,
++    clientId: cfg.loomClientId,
++    consent: cfg.consent,
++  }
++  if (!await loomStore.ownerAllowed(c.env.DB, owner)) throw fail(403, 'ORCH_LOOM_DENIED')
++
++  let input: Record<string, unknown>
++  let keyBytes: Uint8Array
++  let proof: { timestamp: number; nonce: string; signature: string }
++  try {
++    input = wire.record(await c.req.json(), ['publicKey', 'label', 'audience', 'proof'])
++    keyBytes = wire.decoded(input.publicKey, 32)
++    proof = wire.proof(input.proof)
++  } catch {
++    throw fail(400, 'ORCH_INPUT_INVALID')
++  }
++
++  const label = typeof input.label === 'string' ? input.label : ''
++  if (!label.trim() || label !== label.trim() || label.length > 80 || /[\u0000-\u001f\u007f]/.test(label)) {
++    throw fail(400, 'ORCH_INPUT_INVALID')
++  }
++  const requestedAudience = input.audience === undefined ? cfg.orchOrigin : String(input.audience)
++  const validAudience = requestedAudience === cfg.orchOrigin ||
++    (cfg.allowLoopback && isAllowedOrigin(requestedAudience, true) && requestedAudience.startsWith('http://'))
++  if (!validAudience) throw fail(400, 'ORCH_AUDIENCE_INVALID')
++
++  const publicKey = input.publicKey as string
++  try {
++    await wire.verify(
++      publicKey,
++      ['loom.uplink.v1', 'connect', cfg.issuer, cfg.loomClientId, user.authId, publicKey, label, requestedAudience, proof.timestamp, proof.nonce],
++      proof.signature,
++    )
++  } catch {
++    throw fail(403, 'ORCH_PROOF_INVALID')
++  }
++
++  const loomId = `loom-${await wire.hash(keyBytes)}`
++  const issued = await store.issueDirectLoomUplink(c.env.DB, owner, loomId, publicKey, label, proof.timestamp, requestedAudience)
++  if (issued.status === 'denied') throw fail(403, 'ORCH_LOOM_DENIED')
++  if (issued.status === 'revoked') throw fail(409, 'ORCH_LOOM_REVOKED')
++  if (issued.status !== 'ok' || !issued.binding) throw fail(409, 'ORCH_LOOM_CONFLICT')
++
++  const iat = Math.floor(Date.now() / 1000)
++  const exp = iat + DELEGATION_TTL_SECS
++  const jti = crypto.randomUUID()
++  const assertion = await jwtService.signWithKid(c, {
++    protocol: 'loom.uplink.v1',
++    iss: cfg.issuer,
++    sub: user.authId,
++    aud: requestedAudience,
++    azp: cfg.loomClientId,
++    tokenType: 'loom_uplink',
++    loomId: issued.binding.loomId,
++    publicKey: issued.binding.publicKey,
++    label: issued.binding.label,
++    bindingVersion: issued.binding.bindingVersion,
++    enrollmentGeneration: issued.binding.enrollmentGeneration,
++    securityVersion: user.securityVersion ?? 0,
++    jti,
++    iat,
++    nbf: iat,
++    exp,
++  }, 'loom-uplink+jwt')
++
++  return c.json({
++    protocol: 'loom.uplink.v1',
++    assertion,
++    jti,
++    expiresAt: exp * 1000,
++    audience: requestedAudience,
++    connectEndpoint: `${requestedAudience}/v1/loom/connect`,
++    loomId: issued.binding.loomId,
++    bindingVersion: issued.binding.bindingVersion,
++    enrollmentGeneration: issued.binding.enrollmentGeneration,
++  }, 201)
++}
+diff --git a/server/src/services/jwt.ts b/server/src/services/jwt.ts
+index 6e3e984c99d760e8ddbd48a99a1e2957a4147869..00b1b49fed8d0d27d57a9c62e0b22e9ed2651992 100644
+--- a/server/src/services/jwt.ts
++++ b/server/src/services/jwt.ts
+@@ -84,7 +84,7 @@ const loadSigningMaterial = async (c: Context<typeConfig.Context>) => {
+ 
+ export const signWithKid = async (
+   c: Context<typeConfig.Context>, payload: object,
+-  typ: 'JWT' | 'logout+jwt' = 'JWT',
++  typ: 'JWT' | 'logout+jwt' | 'naccount-delegation+jwt' | 'loom-uplink+jwt' = 'JWT',
+ ) => {
+   // Only this request shares signing material, including an in-flight or rejected load.
+   // The next request reads KV again so key rotation does not acquire a cache window.
+@@ -130,7 +130,15 @@ export const getAccessTokenBody = async (
+ ) => {
+   context.set('verified_access_user', undefined)
+   const decoded = decode(accessToken)
+-  const header = decoded.header as unknown as { kid: string }
++  const header = decoded.header as unknown as { kid: string; typ?: string }
++  if (header.typ !== undefined && header.typ !== 'JWT') {
++    loggerUtil.triggerLogger(
++      context,
++      loggerUtil.LoggerLevel.Warn,
++      messageConfig.RequestError.WrongAccessToken,
++    )
++    throw new errorConfig.UnAuthorized(messageConfig.RequestError.WrongAccessToken)
++  }
+ 
+   const publicSecret = await kvService.getJwtPublicSecret(context)
+   const parsedCurrent = await cryptoUtil.importVerifyPublicKey(publicSecret)
+@@ -166,8 +174,10 @@ export const getAccessTokenBody = async (
+     throw new errorConfig.UnAuthorized(messageConfig.RequestError.WrongAccessToken)
+   }
+ 
++  const rawTokenType = (accessTokenBody as { tokenType?: string }).tokenType
+   if (
+-    typeof accessTokenBody.scope !== 'string'
++    typeof accessTokenBody.scope !== 'string' ||
++    (rawTokenType !== undefined && rawTokenType !== 'user' && rawTokenType !== 'service')
+   ) {
+     loggerUtil.triggerLogger(
+       context,
+diff --git a/server/src/services/oauth.ts b/server/src/services/oauth.ts
+index b870c1e6cd7eac27c5da7587d11ae0eda14ce7b6..cde3f4a9d5db7f05a256c527cbccfe45ee617156 100644
+--- a/server/src/services/oauth.ts
++++ b/server/src/services/oauth.ts
+@@ -19,6 +19,7 @@ import {
+ } from 'services'
+ import * as browserSession from './browserSession'
+ import { participate } from './backchannelLogout'
++import * as appDirectoryModel from 'models/appDirectory'
+ import { oauthDto } from 'dtos'
+ import {
+   signInLogModel, userAttributeModel, userAttributeValueModel,
+@@ -221,6 +222,16 @@ export const handleAuthCodeTokenExchange = async (
+     result.id_token = idToken
+   }
+ 
++  if (!c.env.PG_CONNECTION_STRING) {
++    await appDirectoryModel.recordUserAppLogin(
++      c.env.DB,
++      authInfo.user.id,
++      authInfo.request.clientId,
++      authInfo.user.securityVersion ?? 0,
++      scope,
++    )
++  }
++
+   const postLoginWork = (async () => {
+     await userService.increaseLoginCount(
+       c,
+@@ -312,6 +323,16 @@ export const handleRefreshTokenTokenExchange = async (
+     refreshTokenBody.browserSessionId,
+   )
+ 
++  if (!c.env.PG_CONNECTION_STRING) {
++    await appDirectoryModel.recordUserAppLogin(
++      c.env.DB,
++      user.id,
++      refreshTokenBody.clientId,
++      refreshTokenBody.securityVersion ?? 0,
++      refreshTokenBody.scope,
++    )
++  }
++
+   const result: PostTokenByRefreshTokenRes = {
+     access_token: accessToken,
+     expires_in: accessTokenExpiresIn,

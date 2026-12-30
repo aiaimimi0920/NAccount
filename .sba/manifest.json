@@ -2,9 +2,9 @@
   "schemaVersion": 3,
   "id": "naccount-cloudflare",
   "name": "NAccount Cloudflare deployment",
-  "version": "3.12.3",
+  "version": "3.13.0",
   "pipeline": {
-    "lockDigest": "9458e42caac91c9ad25852dbdba36dc62b963c845dff7d734cf17395b2abe09c",
+    "lockDigest": "b75a8a359d326d60bcf72f9e889cc7467353e97b7d9cdb6c1419d580aae2ec50",
     "toolchainDigest": "adfd38c0a449a0a92f88554bdcc65d51b0e77245141047b7d84b5f6076b9d1a1",
     "argumentsDigest": "8e8a9b0f7c9fee7444416a9c97dfaae983cf4918538e1f27d4bdb32471b26f14",
     "architecture": "win32-x64",

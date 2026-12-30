@@ -13,6 +13,24 @@
 - 有效期可选 7、30、90、365 天或永久。永久只表示不按日期失效。最多保留 20 把未撤销密钥（含过期项）。停用可恢复，重新启用和轮换需核验身份；轮换不延长原有效期。撤销不可恢复。若响应丢失，先查列表和最近活动，不能重新获取原密钥。
 - 可选目标包括 NAccount 门户和明确登记、已绑定的第一方 SPA。其他应用先正常登录一次，须具备 openid profile、有效绑定及所需同意；只允许目录中启用的 API 权限，不开放 loom.bind。强制交互式 MFA 的目标不可使用密钥替代该步骤。没有密码或可用验证邮箱时不能创建密钥。
 
+## 给现有登录密钥添加 Orchestrator（3.13.0 起）
+
+1. 用常规方式登录 NAccount 用户中心，打开「管理 API 密钥」。只有本人常规会话可读取诊断；登录接口仍统一返回 `API_KEY_DENIED`，不向持钥者披露账号状态。
+2. 若「Orchestrator 登录检查」提示缺少绑定或同意，先在 `https://orch.yamiyu.com` 用同一账号完成普通登录及授权，再重新打开密钥列表。要求交互验证的应用不能用静态密钥代替 MFA。若提示登记异常，核对第一方目录、SPA 客户端 `orchestrator-hub-spa`、`openid profile` 与精确回调 `https://orch.yamiyu.com/auth/callback`。
+3. 在需要的登录密钥下选择「添加登录应用」，选择 Orchestrator，核对客户端，再完成当前密码和适用的二次验证。只有仍受信的密钥才应追加权限，原密钥所有持有者都会获得新增的登录能力。不会重新显示密钥明文、延长有效期、开放 API 调用或授予永久算力。应用算力授权仍由 Orch 单独处理。
+4. 重新读取列表，确认该密钥已包含目标应用和 `openid profile`，最近活动出现 `login_added`。追加使代次递增，先前的授权码和在线核验的短令牌不能继续使用。原密钥无需替换；客户端应显式指定 `clientId`，尤其是从单应用变为多应用时。撤回应用绑定后重新登录不会自动恢复旧密钥的授权。
+
+管理接口 `POST /account/api/keys` 的 `addLogin` 只接受 `id`、`generation`、单个 `clientId` 和身份复核字段，不接受自定义权限、批量选择或门户自身。仅限有效登录密钥和已绑定的第一方应用，最多 32 项。收到 202 后按原规则提交挑战；成功仅返回 `id`。409 或结果不明时先重读列表，不重放。部署需先应用 `0060_naccount_login_grant_audit.sql`，仅替换代次变更审计触发器，不回填历史授权或密钥。
+
+### 联合回归
+
+在 `melody-auth/server` 用 Node 22.12+ 运行以下命令。`ORCH_CHECKOUT` 指向受信任的本地 Orch 源码；未设置时只跳过跨仓用例。测试用内存 SQLite、测试密钥和内存会话存储，直接调用 Orch 登录、回调和会话模块，验证短会话及重复回调拒绝，不请求线上服务。迁移用例另行验证已有密钥和审计历史不变。
+
+```powershell
+$env:ORCH_CHECKOUT = (Resolve-Path ../../../Orchestrator).Path
+node node_modules/vitest/vitest.mjs run src/__tests__/normal/api-key.test.ts src/__tests__/normal/api-key-migration.test.ts
+```
+
 ## 客户端和 CLI
 
 所有请求走 HTTPS，使用 JSON 请求体，不接受查询参数。只把密钥交给 NAccount，业务应用只拿短期令牌。以下为占位符示例，不能直接用于登录。
