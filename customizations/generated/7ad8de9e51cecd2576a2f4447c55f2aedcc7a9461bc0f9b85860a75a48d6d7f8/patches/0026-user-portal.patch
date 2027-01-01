@@ -1,0 +1,270 @@
+From 70dffaa3c3484da37b3e3432eee4fb856b9e6cf6 Mon Sep 17 00:00:00 2001
+From: aiaimimi0920 <153103332+aiaimimi0920@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 01:16:53 +0800
+Subject: [PATCH] fix(account): require a fresh enrolled email MFA proof
+ alongside the password for personal keys
+
+NAccount-Patch-Topic: user-portal
+---
+ server/src/__tests__/normal/api-key.test.ts   | 48 ++++++++++++++++++-
+ .../src/pages/account/ApiKeysDialog.test.tsx  | 30 ++++++++++++
+ server/src/pages/account/ApiKeysDialog.tsx    | 19 ++++++--
+ server/src/pages/account/auth.ts              |  5 +-
+ server/src/services/apiKeyManagement.ts       | 29 +++++++----
+ 5 files changed, 114 insertions(+), 17 deletions(-)
+
+diff --git a/server/src/__tests__/normal/api-key.test.ts b/server/src/__tests__/normal/api-key.test.ts
+index 283683b0ca1129f05d516a9f6e273605d7a66866..aff404c6183c67e3c08338ff6203f60a4f11cfb0 100644
+--- a/server/src/__tests__/normal/api-key.test.ts
++++ b/server/src/__tests__/normal/api-key.test.ts
+@@ -209,9 +209,55 @@ describe('Scoped personal keys', () => {
+     db.exec('UPDATE user SET securityVersion=1')
+     expect((await request(login, { apiKey })).ok).toBe(false)
+   })
++  it('requires password and a fresh enrolled email proof even without the separate email verification flag', async () => {
++    const send = vi.fn().mockResolvedValue({ messageId: 'local-only' })
++    const config = { EMAIL_PROVIDER_NAME: 'cloudflare', CLOUDFLARE_SENDER_ADDRESS: 'sender@example.test', ENVIRONMENT: 'prod' }
++    for (const [key, value] of Object.entries(config)) vi.stubEnv(key, value)
++    Object.assign(env, config, { CLOUDFLARE_EMAIL: { send }, ENFORCE_ONE_MFA_ENROLLMENT: ['otp', 'email'] })
++    vi.spyOn(cryptoUtil, 'genRandom6DigitString').mockReturnValue('654321')
++    db.exec("UPDATE user SET emailVerified=0,mfaTypes='email',locale='en' WHERE id=1")
++    const directory = await ok(request(keys, undefined, owner))
++    expect(directory.canCreate).toBe(true)
++    const grants = [portal, mail].map((clientId) => ({ clientId, scopes: ['openid', 'profile'] }))
++    const intent = { ...create, name: 'codex', grants, expiresAt: Date.now() + 365 * 86400000 }
++    expect((await request(keys, { ...intent, password: 'wrong' }, owner)).ok).toBe(false)
++    expect(send).not.toHaveBeenCalled()
++    const start = await request(keys, intent, owner)
++    expect(start.status).toBe(202)
++    const { challenge, required } = await start.json() as any
++    expect(required).toEqual(['emailCode'])
++    expect(send).toHaveBeenCalledTimes(1)
++    expect(send.mock.calls[0][0]).toMatchObject({ to: 'owner@example.test', subject: 'Account verification code',
++      html: expect.stringContaining('654321') })
++    const confirm = (emailCode: string) => request(keys + '/confirm', { challenge, emailCode }, owner)
++    expect((await confirm('123456')).status).toBe(403)
++    expect((await ok(request(keys, undefined, owner))).keys).toEqual([])
++    const { apiKey } = await ok(confirm('654321'))
++    expect((await confirm('654321')).status).toBe(409)
++    expect((await ok(request(keys, undefined, owner))).keys).toMatchObject([{ name: 'codex', grants, expiresAt: intent.expiresAt }])
++    expect(db.prepare('SELECT emailVerified FROM user WHERE id=1').get()).toEqual({ emailVerified: 0 })
++    await ok(request(login, { apiKey }))
++  })
++  it('never uses an unverified email alone, a missing delivery channel or a policy-only enrollment', async () => {
++    const send = vi.spyOn(emailService, 'sendEmailMfa').mockResolvedValue('654321')
++    const blocked = async () => {
++      expect((await ok(request(keys, undefined, owner))).canCreate).toBe(false)
++      expect((await request(keys, create, owner)).status).toBe(403)
++      expect(send).not.toHaveBeenCalled()
++    }
++    Object.assign(env, { EMAIL_PROVIDER_NAME: 'cloudflare', CLOUDFLARE_EMAIL: undefined })
++    db.exec("UPDATE user SET emailVerified=0,mfaTypes='email' WHERE id=1")
++    await blocked()
++    Object.assign(env, { CLOUDFLARE_EMAIL: {}, CLOUDFLARE_SENDER_ADDRESS: 'sender@example.test' })
++    db.exec('UPDATE user SET password=NULL WHERE id=1')
++    await blocked()
++    db.prepare("UPDATE user SET password=?,mfaTypes='' WHERE id=1").run(hash)
++    db.exec("UPDATE app SET useSystemMfaConfig=0,requireEmailMfa=1 WHERE clientId='naccount-user-portal'")
++    await blocked()
++  })
+   it('binds an emailed second proof to the creation intent and consumes it once', async () => {
+     Object.assign(env, { EMAIL_PROVIDER_NAME: 'resend', RESEND_API_KEY: 'fixture', RESEND_SENDER_ADDRESS: 'sender@example.test' })
+-    vi.spyOn(emailService, 'sendChangeEmailVerificationCode').mockResolvedValue('654321')
++    vi.spyOn(emailService, 'sendEmailMfa').mockResolvedValue('654321')
+     Object.assign(env, { ENFORCE_ONE_MFA_ENROLLMENT: ['otp', 'email'] })
+     expect((await ok(request(keys, undefined, owner))).apps).toEqual([])
+     db.exec("UPDATE user SET password=NULL,mfaTypes='email'")
+diff --git a/server/src/pages/account/ApiKeysDialog.test.tsx b/server/src/pages/account/ApiKeysDialog.test.tsx
+index 085df89545779b2f5ad331b77def86c4ee33e01d..52de4e9eded20efc227e1f616260dfc43f8e2d09 100644
+--- a/server/src/pages/account/ApiKeysDialog.test.tsx
++++ b/server/src/pages/account/ApiKeysDialog.test.tsx
+@@ -19,6 +19,36 @@ beforeEach(() => {
+ afterEach(() => { render(null, root); root.remove(); vi.unstubAllGlobals() })
+ 
+ describe('API key dialogs', () => {
++  it('snapshots all login apps for 365 days and confirms by email without resending credentials', async () => {
++    const apps = ['NAccount', 'Loom Desktop', 'EasyEmail', 'Orchestrator Hub (SPA)'].map((name, i) => ({ name, clientId: 'app' + i, access: [] }))
++    const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ ...directory, apps }))
++      .mockResolvedValueOnce(Response.json({ challenge: 'once', required: ['emailCode'] }, { status: 202 }))
++      .mockResolvedValueOnce(Response.json({ error: 'never-display-this' }, { status: 403 }))
++      .mockResolvedValueOnce(Response.json({ apiKey: fixture, id: 'local' }))
++    vi.stubGlobal('fetch', fetcher)
++    render(<ApiKeysDialog locale='en' accessToken='portal' onClose={() => {}} />, root)
++    await waitFor(() => fireEvent.click(button('Create key')))
++    await waitFor(() => expect(field('Name')).toBeTruthy())
++    field('Name').value = 'codex'; field('Lifetime').value = '365'
++    fireEvent.click(field('All currently eligible apps'))
++    await waitFor(() => expect(field('NAccount').disabled).toBe(true))
++    field('Current password').value = 'test'
++    const earliest = Date.now() + 365 * 86400000
++    fireEvent.click(button('Create key'))
++    await waitFor(() => expect(field('Email code')).toBeTruthy())
++    const body = JSON.parse(fetcher.mock.calls[1][1].body)
++    expect(body.expiresAt).toBeGreaterThanOrEqual(earliest)
++    expect(body.expiresAt).toBeLessThanOrEqual(Date.now() + 365 * 86400000)
++    expect(body).toMatchObject({ action: 'create', name: 'codex', kind: 'login', password: 'test',
++      grants: apps.map(({ clientId }) => ({ clientId, scopes: ['openid', 'profile'] })) })
++    field('Email code').value = '123456'; fireEvent.click(button('Verify'))
++    await waitFor(() => expect(getByRole(root, 'alert').textContent).toContain('Incorrect verification code'))
++    expect(root.textContent).not.toContain('never-display-this')
++    field('Email code').value = '654321'; fireEvent.click(button('Verify'))
++    await waitFor(() => expect(root.querySelector('code')?.textContent).toBe(fixture))
++    expect(fetcher.mock.calls[3][0]).toBe('/account/api/keys/confirm')
++    expect(JSON.parse(fetcher.mock.calls[3][1].body)).toEqual({ challenge: 'once', emailCode: '654321' })
++  })
+   it('submits only selected permissions and clears the one-time secret', async () => {
+     const fetcher = vi.fn().mockResolvedValueOnce(Response.json(directory))
+       .mockResolvedValueOnce(Response.json({ apiKey: fixture, id: 'local' })).mockResolvedValueOnce(Response.json(directory))
+diff --git a/server/src/pages/account/ApiKeysDialog.tsx b/server/src/pages/account/ApiKeysDialog.tsx
+index 3c4d79e3fa225adf9df03b608d6a9517343fbc41..0bd32c719abae3121141f9a52f3b5427c66f6a26 100644
+--- a/server/src/pages/account/ApiKeysDialog.tsx
++++ b/server/src/pages/account/ApiKeysDialog.tsx
+@@ -1,6 +1,6 @@
+ import { useEffect, useRef, useState } from 'hono/jsx'
+ import Dialog from './Dialog'
+-import { request } from './auth'
++import { PortalError, request } from './auth'
+ import { PortalLocale } from './i18n'
+ 
+ interface Grant { clientId: string; scopes: string[] }
+@@ -79,11 +79,21 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+       choose(null)
+       if (result.apiKey) setSecret(result.apiKey)
+       else await load()
+-    } catch { setError(tr('操作未确认。请检查验证码、密码和有效期，或重新打开列表核对状态。', 'Not confirmed. Check credentials and expiry or reopen the list to verify status.')) }
++    } catch (err) {
++      const status = err instanceof PortalError ? err.status : undefined
++      if (status === 401) setError(tr('会话已失效，请重新登录。', 'Session expired. Sign in again.'))
++      else if (status === 429) setError(tr('请求过于频繁，请稍后再试。', 'Too many attempts. Try again later.'))
++      else if (status === 409) setError(tr('验证已失效或密钥状态已改变，请重新打开列表。', 'Verification expired or key state changed. Reopen the list.'))
++      else if (status === 503) setError(tr('验证服务暂不可用，请稍后再试。', 'Verification service unavailable. Try again later.'))
++      else if (challenge && status === 403) setError(tr('验证码不正确，请检查后重试。', 'Incorrect verification code. Check the code and try again.'))
++      else if (status === 400 || status === 403 || status === 404) setError(tr('请求被拒绝，请检查当前密码、验证方式和应用选择。', 'Request denied. Check your current password, verification method and selected apps.'))
++      else setError(tr('操作结果未知，请先重新打开列表核对状态。', 'Result unknown. Reopen the list to check before retrying.'))
++    }
+     finally { lock.current = false; setBusy(false) }
+   }
+   const proof = action === 'create' || action === 'enable' || action === 'rotate'
+-  const button = (op: Action, item: Key) => <button type='button' class='btn' onClick={() => choose(op, item)}>{labels[op]}</button>
++  const button = (op: Action, item: Key) => <button type='button' class='btn' disabled={!data?.canCreate && (op === 'rotate' || op === 'enable')}
++    onClick={() => choose(op, item)}>{labels[op]}</button>
+   return <Dialog title={tr('API 密钥', 'API keys')} locale={locale} busy={busy} onClose={onClose} danger={action === 'revoke'}>
+     {error && <p role='alert' class='error-inline'>{error}</p>}
+     {secret ? <>
+@@ -94,7 +104,7 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+       <p class='muted'>{tr('登录密钥只用于身份验证。自动化任务请选「仅 API 调用」。', 'Use login keys for identity, API-only keys for automation.')}</p>
+       <div class='form-actions'><button class='btn primary' disabled={!data.canCreate || !data.apps.length || data.keys.length >= 20}
+         onClick={() => choose('create')}>{labels.create}</button></div>
+-      {!data.canCreate && <p>{tr('请先设置密码或验证邮箱。', 'Set a password or verify your email first.')}</p>}
++      {!data.canCreate && <p>{tr('无法完成身份验证，请检查邮箱验证状态和二次验证方式。', 'Verification unavailable. Check your email verification status and MFA settings.')}</p>}
+       {!data.apps.length && <p>{tr('暂无可使用密钥的应用。', 'No eligible apps.')}</p>}
+       <ul class='session-list'>{data.keys.map((item) => {
+         const expired = item.expiresAt !== null && item.expiresAt <= Date.now()
+@@ -111,6 +121,7 @@ export default function ApiKeysDialog({ accessToken, locale, onClose }: {
+       </details>}
+     </> : <form key={challenge?.challenge || action} onSubmit={submit} method='post' autoComplete='off'>
+       <strong>{labels[action]} {key?.name}</strong>
++      {challenge && <p role='status'>{tr('请输入刚收到的验证码，5 分钟内有效。', 'Enter the code you just received. It expires in 5 minutes.')}</p>}
+       {challenge ? challenge.required.map((name) => <label class='field' key={name}>
+         {name === 'emailCode' ? tr('邮箱验证码', 'Email code') : tr('短信验证码', 'SMS code')}
+         <input required name={name} autoComplete='one-time-code' inputMode='numeric' pattern='[0-9]{6}' /></label>) : <>
+diff --git a/server/src/pages/account/auth.ts b/server/src/pages/account/auth.ts
+index 6e01ec4f6ec7cb652c748b28eb76527f01f78ec7..69be514c567a101a95045664245ba01186b3a950 100644
+--- a/server/src/pages/account/auth.ts
++++ b/server/src/pages/account/auth.ts
+@@ -34,7 +34,8 @@ const ssoHintKey = 'naccount.portal.sso_hint'
+ const transactionTtl = 10 * 60 * 1000
+ 
+ export class PortalError extends Error {
+-  constructor(public code: 'SESSION_EXPIRED' | 'NETWORK_ERROR' | 'REQUEST_FAILED' | 'INVALID_CALLBACK' | 'NOT_CONFIGURED') {
++  constructor(public code: 'SESSION_EXPIRED' | 'NETWORK_ERROR' | 'REQUEST_FAILED' | 'INVALID_CALLBACK' | 'NOT_CONFIGURED',
++    public status?: number) {
+     super(code)
+   }
+ }
+@@ -50,7 +51,7 @@ export async function request<T>(url: string, options: RequestInit = {}): Promis
+     const response = await fetch(url, { ...options, signal: controller.signal, cache: 'no-store' })
+     if (!response.ok) {
+       // Do not expose upstream bodies: they can contain account or token data.
+-      throw new PortalError(response.status === 401 ? 'SESSION_EXPIRED' : response.status === 503 ? 'NOT_CONFIGURED' : 'REQUEST_FAILED')
++      throw new PortalError(response.status === 401 ? 'SESSION_EXPIRED' : response.status === 503 ? 'NOT_CONFIGURED' : 'REQUEST_FAILED', response.status)
+     }
+     return await response.json() as T
+   } catch (error) {
+diff --git a/server/src/services/apiKeyManagement.ts b/server/src/services/apiKeyManagement.ts
+index 1bdbdbd44f70d66a4e609ce4d992b8a8843c0aed..b6d9023a4ce09d2ca51c4c0d978f813ee17e92e9 100644
+--- a/server/src/services/apiKeyManagement.ts
++++ b/server/src/services/apiKeyManagement.ts
+@@ -4,6 +4,17 @@ import { capabilities, emailReady, enforceLimits, smsReady, verifyCurrentCredent
+ import { C, deny, Grant, grantsFor, Kind, randomSecret, targets } from './apiKeyPolicy'
+ 
+ type Owner = Awaited<ReturnType<typeof actorWithApp>>
++function proofPolicy(c: C, { user, app }: Owner) {
++  const caps = capabilities(c, user, app)
++  const email = !user.password || caps.emailRequired
++  // Enrolling email MFA does not set emailVerified. Accept that factor only
++  // alongside a current password, never as an unverified standalone identity.
++  const enrolledWithPassword = !!user.password && user.mfaTypes.includes('email')
++  const emailOk = !email || !!(user.email && (user.emailVerified || enrolledWithPassword) && emailReady(c))
++  const smsOk = !caps.smsRequired || !!(user.smsPhoneNumber && user.smsPhoneNumberVerified && smsReady(c))
++  return { caps, email, canCreate: !!user.email && emailOk && smsOk }
++}
++
+ type Intent = { action: 'create'; kind: Kind; name: string; grants: Grant[]; expiresAt: number | null }
+   | { action: 'rotate' | 'enable'; id: string; generation: number }
+ const guard = ({ user, app }: Owner, c: C) => digest(JSON.stringify([user.securityVersion, user.password,
+@@ -11,7 +22,8 @@ const guard = ({ user, app }: Owner, c: C) => digest(JSON.stringify([user.securi
+   user.smsPhoneNumberVerified, capabilities(c, user, app)]))
+ 
+ export async function list(c: C) {
+-  const { user, app } = await actorWithApp(c)
++  const context = await actorWithApp(c)
++  const { user } = context
+   const [apps, keys, events] = await Promise.all([
+     targets(c, user),
+     c.env.DB.prepare(`SELECT id,name,kind,suffix,status,createdAt,expiresAt,lastUsedAt,lastClientId,grants,generation
+@@ -19,11 +31,10 @@ export async function list(c: C) {
+     c.env.DB.prepare(`SELECT keyId,action,clientId,createdAt FROM naccount_api_key_event
+       WHERE userId=? ORDER BY id DESC LIMIT 30`).bind(user.id).all(),
+   ])
+-  const caps = capabilities(c, user, app)
++  const { caps, canCreate } = proofPolicy(c, context)
+   return c.json({ apps: apps.map(({ clientId, name, login, access }) => ({ clientId, name, login, access })),
+     keys: keys.results.map((row) => ({ ...row, grants: JSON.parse(row.grants) })), events: events.results,
+-    passwordRequired: caps.passwordRequired, otpRequired: caps.otpRequired,
+-    canCreate: !!user.password || !!(user.email && user.emailVerified && emailReady(c)) })
++    passwordRequired: caps.passwordRequired, otpRequired: caps.otpRequired, canCreate })
+ }
+ 
+ async function apply(c: C, { user }: Owner, intent: Intent) {
+@@ -57,7 +68,7 @@ async function apply(c: C, { user }: Owner, intent: Intent) {
+ 
+ export async function change(c: C) {
+   const context = await actorWithApp(c)
+-  const { user, app } = context
++  const { user } = context
+   const body = await c.req.json()
+   const { action, id, generation } = body
+   const allowed = action === 'create' ? ['action', 'name', 'kind', 'grants', 'expiresAt', 'password', 'otp']
+@@ -83,10 +94,8 @@ export async function change(c: C) {
+   } else if ((action === 'rotate' || action === 'enable') && typeof id === 'string' && Number.isSafeInteger(generation)) {
+     intent = { action, id, generation }
+   } else deny(400)
+-  const caps = capabilities(c, user, app)
+-  const email = !user.password || caps.emailRequired
+-  if (email && (!user.email || !user.emailVerified || !emailReady(c))) deny(403)
+-  if (caps.smsRequired && (!user.smsPhoneNumber || !user.smsPhoneNumberVerified || !smsReady(c))) deny(403)
++  const { caps, email, canCreate } = proofPolicy(c, context)
++  if (!canCreate) deny(403)
+   const ip = await digest(c.req.header('CF-Connecting-IP') ?? 'local')
+   await enforceLimits(c, [{ bucket: 'key-owner:' + user.id, maximum: 12, duration: 3600000 },
+     { bucket: 'key-ip:' + ip, maximum: 40, duration: 3600000 }])
+@@ -96,7 +105,7 @@ export async function change(c: C) {
+   const challenge = crypto.randomUUID()
+   const proofs: Record<string, string> = {}
+   if (email) {
+-    const code = await emailService.sendChangeEmailVerificationCode(c, user.email!, user.locale, user.orgSlug)
++    const code = await emailService.sendEmailMfa(c, user.email!, user.orgSlug, user.locale)
+     if (!code) deny(503)
+     proofs.emailCode = await digest(challenge + ':emailCode:' + code)
+   }

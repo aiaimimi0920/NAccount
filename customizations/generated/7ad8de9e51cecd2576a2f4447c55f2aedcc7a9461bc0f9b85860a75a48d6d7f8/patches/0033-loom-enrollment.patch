@@ -1,0 +1,89 @@
+From c9e1bae59d431dc4e7de950c9b2c2bdb532114a3 Mon Sep 17 00:00:00 2001
+From: aiaimimi0920 <153103332+aiaimimi0920@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 03:56:46 +0800
+Subject: [PATCH] fix(loom): bind direct uplinks to the configured status
+ consumer and retire stale tickets
+
+NAccount-Patch-Topic: loom-enrollment
+---
+ server/src/__tests__/normal/app-directory.test.ts | 13 +++++++++++++
+ server/src/models/appDirectory.ts                 |  5 +++++
+ server/src/services/appDirectory.ts               |  4 +++-
+ 3 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/server/src/__tests__/normal/app-directory.test.ts b/server/src/__tests__/normal/app-directory.test.ts
+index c27ecfbdcc4b7a1dbcca1dc228f2a25f8e13178c..902b6520a74639ca21240af76224f553dc5b68b2 100644
+--- a/server/src/__tests__/normal/app-directory.test.ts
++++ b/server/src/__tests__/normal/app-directory.test.ts
+@@ -157,6 +157,10 @@ describe('NAccount subject app directory, delegation tokens, and Loom uplink ass
+   })
+ 
+   it('mints verifiable Loom uplink assertions with Ed25519 proof and lists active Looms in the same-subject directory', async () => {
++    env.NACCOUNT_ORCH_CLIENT_ID = 'orch-fixture'
++    db.exec(`INSERT INTO app(name,type,clientId,secret) VALUES('Orch fixture','s2s','orch-fixture','fixture-secret');
++      INSERT INTO app_scope(appId,scopeId) SELECT a.id,s.id FROM app a CROSS JOIN scope s
++      WHERE a.clientId='orch-fixture' AND s.name='loom.binding.status';`)
+     const loomToken = await mintUserToken({
+       sub: 'owner-a',
+       azp: 'loom-fixture',
+@@ -192,6 +196,15 @@ describe('NAccount subject app directory, delegation tokens, and Loom uplink ass
+       enrollmentGeneration: 1,
+     })
+ 
++    const service = await mintUserToken({ sub: 'orch-fixture', azp: 'orch-fixture', scope: 'loom.binding.status', tokenType: 'service' })
++    const status = await app.request('/api/loom/v1/bindings/status', {
++      method: 'POST',
++      headers: { Authorization: `Bearer ${service}`, 'Content-Type': 'application/json' },
++      body: JSON.stringify({ loomId, audience: orchOrigin, nonce }),
++    }, env)
++    expect(status.status, await status.clone().text()).toBe(200)
++    expect(await status.json()).toMatchObject({ loomId, status: 'active', enrollmentGeneration: 1, subject: 'owner-a' })
++
+     // Exact replay with same timestamp is rejected.
+     const replayProof = await app.request('/api/orch/v1/loom-uplink', {
+       method: 'POST',
+diff --git a/server/src/models/appDirectory.ts b/server/src/models/appDirectory.ts
+index bc330a5b3147441735bb11eeef97bcca42feaa81..08458e45717d8d7a42a985d2a66aaaf8a57329ee 100644
+--- a/server/src/models/appDirectory.ts
++++ b/server/src/models/appDirectory.ts
+@@ -230,6 +230,7 @@ export const issueDirectLoomUplink = async (
+   label: string,
+   proofTimestamp: number,
+   audience: string,
++  consumer: string | null,
+ ) => {
+   const created = await loomStore.create(db, owner, loomId, publicKey, label)
+   const existing = created ?? await loomStore.get(db, loomId)
+@@ -245,6 +246,9 @@ export const issueDirectLoomUplink = async (
+     SET label = ?,
+         grantSecurityVersion = ?,
+         grantAudience = ?,
++        grantConsumer = ?,
++        grantHash = NULL,
++        grantExpiresAt = NULL,
+         consumedAt = ?,
+         lastProofAt = ?,
+         enrollmentGeneration = enrollmentGeneration + 1
+@@ -259,6 +263,7 @@ export const issueDirectLoomUplink = async (
+     label,
+     owner.version,
+     audience,
++    consumer,
+     now,
+     proofTimestamp,
+     loomId,
+diff --git a/server/src/services/appDirectory.ts b/server/src/services/appDirectory.ts
+index c09dc8d995ba43cb6720b6670ae8690aa317c8da..82763e9b15f064d3c8ef2e67ff6a06a98f68c831 100644
+--- a/server/src/services/appDirectory.ts
++++ b/server/src/services/appDirectory.ts
+@@ -217,7 +217,9 @@ export async function mintLoomUplinkAssertion(c: Ctx) {
+   }
+ 
+   const loomId = `loom-${await wire.hash(keyBytes)}`
+-  const issued = await store.issueDirectLoomUplink(c.env.DB, owner, loomId, publicKey, label, proof.timestamp, requestedAudience)
++  // Only the configured service may reconcile the new generation, never a previous ticket's consumer.
++  const consumer = requestedAudience === cfg.orchOrigin ? c.env.NACCOUNT_ORCH_CLIENT_ID || null : null
++  const issued = await store.issueDirectLoomUplink(c.env.DB, owner, loomId, publicKey, label, proof.timestamp, requestedAudience, consumer)
+   if (issued.status === 'denied') throw fail(403, 'ORCH_LOOM_DENIED')
+   if (issued.status === 'revoked') throw fail(409, 'ORCH_LOOM_REVOKED')
+   if (issued.status !== 'ok' || !issued.binding) throw fail(409, 'ORCH_LOOM_CONFLICT')

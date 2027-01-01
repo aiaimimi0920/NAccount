@@ -1,0 +1,1130 @@
+From 4371330785d62aeaaefd7b112cd8f519b903e25b Mon Sep 17 00:00:00 2001
+From: aiaimimi0920 <153103332+aiaimimi0920@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 03:26:18 +0800
+Subject: [PATCH] fix(auth): preserve remembered sign-in across reopens and
+ renewals
+
+NAccount-Patch-Topic: remember-me-30-day
+---
+ .../normal/account-browser-sessions.test.ts   | 51 +++++++++--
+ server/src/__tests__/normal/api-key.test.ts   | 45 +++++++++-
+ server/src/configs/type.ts                    |  2 +
+ server/src/handlers/oauth.tsx                 | 11 ++-
+ server/src/middlewares/setup.ts               | 27 +++---
+ server/src/pages/Main.tsx                     |  8 +-
+ server/src/pages/account/Account.test.tsx     | 16 ++++
+ server/src/pages/account/Account.tsx          | 42 +++++++--
+ server/src/pages/account/AuthDialog.test.tsx  | 25 ++++++
+ server/src/pages/account/auth.test.ts         | 53 ++++++++++-
+ server/src/pages/account/auth.ts              | 87 +++++++++++++++----
+ server/src/pages/blocks/SignIn.tsx            |  4 +-
+ server/src/pages/tools/param.ts               |  1 -
+ server/src/pages/views/RecoveryCodeSignIn.tsx |  4 +-
+ server/src/pages/views/SignIn.tsx             |  7 +-
+ server/src/routes/account.tsx                 |  5 +-
+ server/src/services/accountProfile.ts         |  2 +-
+ server/src/services/apiKeyLogin.ts            | 51 +++++++++--
+ server/src/services/jwt.ts                    |  9 +-
+ server/src/services/oauth.ts                  | 12 ++-
+ server/src/services/session.ts                | 31 ++++---
+ 21 files changed, 406 insertions(+), 87 deletions(-)
+
+diff --git a/server/src/__tests__/normal/account-browser-sessions.test.ts b/server/src/__tests__/normal/account-browser-sessions.test.ts
+index b4b2c8c3c6dc1f141a6d7b677937e1458684d615..82d19704a449652202de487a3a30dc5daafbf55e 100644
+--- a/server/src/__tests__/normal/account-browser-sessions.test.ts
++++ b/server/src/__tests__/normal/account-browser-sessions.test.ts
+@@ -19,8 +19,8 @@ const browserPath = '/account/api/browser-sessions'
+ const scope = 'openid profile offline_access'
+ const verifier = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'
+ const signInTime = timeUtil.getCurrentTimestamp()
+-type Tokens = { access_token: string; refresh_token: string; id_token: string }
+-type BrowserJar = { cookie?: string; agent?: string }
++type Tokens = { access_token: string; refresh_token: string; id_token: string; refresh_token_expires_on: number }
++type BrowserJar = { cookie?: string; agent?: string; maxAge?: number }
+ type List = {
+   currentKnown: boolean;
+   sessions: { id: string; current: boolean; createdAt: number; browser: string; platform: string }[];
+@@ -49,6 +49,7 @@ beforeEach(async () => {
+   }
+ })
+ afterEach(() => {
++  vi.useRealTimers()
+   mockedKV.empty()
+   db.close()
+   vi.restoreAllMocks()
+@@ -62,7 +63,10 @@ async function request(path: string, options: RequestInit = {}, jar?: BrowserJar
+   if (jar?.agent) headers.set('User-Agent', jar.agent)
+   const response = await app.request(`${base}${path}`, { ...options, headers }, env)
+   const cookie = response.headers.getSetCookie().at(-1)?.split(';')[0]
+-  if (jar && cookie !== undefined) jar.cookie = cookie
++  if (jar && cookie !== undefined) {
++    jar.cookie = cookie
++    jar.maxAge = Number(/Max-Age=(\d+)/.exec(response.headers.getSetCookie().at(-1)!)?.[1] ?? 0)
++  }
+   return response
+ }
+ 
+@@ -101,11 +105,11 @@ const list = async (item: Tokens, cursor?: string) => {
+   expect(response.status).toBe(200)
+   return await response.json() as List
+ }
+-const silent = async (jar: BrowserJar, id = client, policy?: Policy) => {
++const silent = async (jar: BrowserJar, id = client, policy?: Policy, extra = {}) => {
+   const response = await request(`${routeConfig.OauthRoute.Authorize}?${new URLSearchParams({
+     client_id: id, redirect_uri: callback(id), response_type: 'code', state: 'state', scope,
+     code_challenge: await genCodeChallenge(verifier), code_challenge_method: 'S256', prompt: 'none',
+-    ...(policy ? { policy } : {}),
++    ...(policy ? { policy } : {}), ...extra,
+   })}`, {}, jar)
+   expect(response.status).toBe(302)
+   return new URL(response.headers.get('location')!).searchParams
+@@ -114,6 +118,43 @@ const ownerTokens = async (jar: BrowserJar) => jsonTokens(await exchange((await
+ const userInfo = (item: Tokens) => bearer(item, routeConfig.OauthRoute.Userinfo)
+ 
+ describe.skipIf(process.env.TEST_MODE === 'node')('D1 browser sessions', () => {
++  it('keeps the original deadline across repeated silent logins, app switches and refresh', async () => {
++    vi.useFakeTimers({ toFake: ['Date'] })
++    const start = timeUtil.getCurrentTimestamp()
++    const day = 86400
++    const jar: BrowserJar = {}
++    const original = await jsonTokens(await exchange((await signIn(jar, 'owner', bindings, undefined, true)).code))
++    for (const [days, id] of [[1, client], [8, appClient], [29, client]] as const) {
++      vi.setSystemTime((start + days * day) * 1000)
++      const code = (await silent(jar, id)).get('code')
++      expect(code).toBeTruthy()
++      expect(jar.maxAge).toBe((30 - days) * day)
++      const renewed = await jsonTokens(await exchange(code!, id))
++      expect(renewed.refresh_token_expires_on).toBe(start + 30 * day)
++      expect((await refresh(original)).status).toBe(200)
++    }
++    expect(original.refresh_token_expires_on).toBe(start + 30 * day)
++    vi.setSystemTime((start + 30 * day - 15) * 1000)
++    expect(await (await refresh(original)).json()).toMatchObject({ expires_in: 15, expires_on: start + 30 * day })
++    const lastCode = (await silent(jar)).get('code')!
++    expect(await (await exchange(lastCode)).json()).toMatchObject({ expires_in: 15, refresh_token_expires_in: 15 })
++    vi.setSystemTime((start + 30 * day) * 1000)
++    expect((await silent(jar)).get('error')).toBe('login_required')
++    expect((await refresh(original)).ok).toBe(false)
++  })
++  it('does not let a query opt in or a stale client undo an explicit opt-out', async () => {
++    vi.useFakeTimers({ toFake: ['Date'] })
++    const jar: BrowserJar = {}
++    await signIn(jar, 'owner', bindings, undefined, true)
++    await silent(jar, appClient)
++    await signIn(jar, 'owner', bindings, undefined, false)
++    expect(jar.maxAge).toBe(0)
++    await silent(jar, appClient, undefined, { remember_me: 'true' })
++    expect(jar.maxAge).toBe(0)
++    vi.setSystemTime(Date.now() + 3600000)
++    expect((await silent(jar)).get('error')).toBe('login_required')
++    expect((await silent(jar, appClient)).get('error')).toBe('login_required')
++  })
+   it('sets a 30-day device cookie and tracked session only when requested', async () => {
+     const remembered = await signIn({}, 'owner', bindings, undefined, true)
+     expect(remembered.cookieHeader).toContain('Max-Age=2592000')
+diff --git a/server/src/__tests__/normal/api-key.test.ts b/server/src/__tests__/normal/api-key.test.ts
+index 9dd1984c1323affb43ecf3706bac19b3707f3608..578ff6951efdaab0d7f6a0be70c48244172bab73 100644
+--- a/server/src/__tests__/normal/api-key.test.ts
++++ b/server/src/__tests__/normal/api-key.test.ts
+@@ -80,9 +80,52 @@ beforeEach(async () => {
+   await recordUserAppLogin(env.DB, 1, mail, 0, 'openid profile')
+   owner = await token('owner')
+ })
+-afterEach(() => { db.close(); vi.restoreAllMocks(); vi.unstubAllEnvs() })
++afterEach(() => { vi.useRealTimers(); db.close(); vi.restoreAllMocks(); vi.unstubAllEnvs() })
+ 
+ describe('Scoped personal keys', () => {
++  it('restores a remembered read-only portal grant only with its same-origin HttpOnly cookie, until logout or key revocation', async () => {
++    const { id, apiKey } = await issue()
++    const uri = issuer + '/account'
++    const exchangePortal = async (rememberMe: boolean) => {
++      const { code } = await ok(authorize(apiKey, { clientId: portal, redirectUri: uri, rememberMe }))
++      const response = await app.request('/oauth2/v1/token', {
++        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: issuer, 'X-NAccount-Portal': '1' },
++        body: new URLSearchParams({ code, grant_type: 'authorization_code', redirect_uri: uri, client_id: portal, code_verifier: verifier }),
++      }, env)
++      const result = await ok(response)
++      expect(result.refresh_token).toBeUndefined()
++      return { cookie: response.headers.get('set-cookie'), marker: result.portal_key_session }
++    }
++    expect(await exchangePortal(false)).toEqual({ cookie: null, marker: undefined })
++    vi.useFakeTimers({ toFake: ['Date'] })
++    const start = Date.now()
++    const remembered = await exchangePortal(true)
++    expect(remembered.cookie).toContain('Max-Age=2592000')
++    for (const flag of ['HttpOnly', 'Secure', 'SameSite=Strict']) expect(remembered.cookie).toContain(flag)
++    expect(remembered.cookie).not.toContain(apiKey)
++    const resume = (entry = remembered, method = 'POST', origin = issuer) => app.request('/account/api/key-session', {
++      method, headers: { Cookie: entry.cookie!.split(';')[0], Origin: origin, 'X-NAccount-Key-Session': entry.marker },
++    }, env)
++    expect((await resume(remembered, 'POST', 'https://other.example.test')).ok).toBe(false)
++    expect((await resume({ ...remembered, marker: 'other' })).ok).toBe(false)
++    vi.setSystemTime(start + 8 * 86400000)
++    const renewed = await ok(resume())
++    expect(renewed.refresh_token).toBeUndefined()
++    expect(renewed.portal_key_session).toBe(remembered.marker)
++    expect(renewed.portal_key_expires_on).toBe(Math.floor(start / 1000) + 30 * 86400)
++    expect(await ok(request('/account/api/profile', undefined, renewed.access_token))).toMatchObject({ canEdit: false })
++    expect((await request(keys, undefined, renewed.access_token)).ok).toBe(false)
++    const logout = await resume(remembered, 'DELETE')
++    expect(logout.status).toBe(200)
++    expect(logout.headers.get('set-cookie')).toContain('Max-Age=0')
++    expect((await resume()).ok).toBe(false)
++    const again = await exchangePortal(true)
++    vi.setSystemTime(start + 38 * 86400000)
++    expect((await resume(again)).ok).toBe(false)
++    const latest = await exchangePortal(true)
++    await ok(request(keys, { action: 'disable', id, generation: 1, password }, await token('owner')))
++    expect((await resume(latest)).ok).toBe(false)
++  })
+   it.runIf(process.env.ORCH_CHECKOUT)('redeems the key through the local Orch browser callback and bounds its session', async () => {
+     // Use the actual peer checkout, in-memory grant storage and no network or real credentials.
+     const file = resolve(process.env.ORCH_CHECKOUT!, 'apps/orch-cf-worker/account/session.mjs')
+diff --git a/server/src/configs/type.ts b/server/src/configs/type.ts
+index e565b4010ad08fe10f3a3acb6106251823b090b7..b91d23d24e8c1b3645ba220e43be412ce997faf9 100644
+--- a/server/src/configs/type.ts
++++ b/server/src/configs/type.ts
+@@ -139,6 +139,7 @@ export interface AuthCodeBodyMfaConfig {
+ 
+ export interface AuthCodeBody {
+   browserSessionId?: string;
++  rememberUntil?: number;
+   requiresBrowserSession?: true;
+   request: oauthDto.GetAuthorizeDto;
+   user: userModel.Record;
+@@ -194,6 +195,7 @@ export interface BasicAuthBody {
+ }
+ 
+ export interface RefreshTokenBody {
++  issuedAt?: number;
+   browserSessionId?: string;
+   securityVersion?: number;
+   authId: string;
+diff --git a/server/src/handlers/oauth.tsx b/server/src/handlers/oauth.tsx
+index 853d6ec4fb49005788938a4e6453433a7b2bd87a..0487de377745776efeacb70c3f9bf5023b8b33c4 100644
+--- a/server/src/handlers/oauth.tsx
++++ b/server/src/handlers/oauth.tsx
+@@ -1,6 +1,6 @@
+ import { Context } from 'hono'
+ import { needsReauth } from 'services/policyReauth'
+-import { redeem } from 'services/apiKeyLogin'
++import { clearPortalKeyCookie, redeem } from 'services/apiKeyLogin'
+ import {
+   ClientType, PostTokenByClientCredentialsRes,
+   genRandomString,
+@@ -44,7 +44,6 @@ export const parseGetAuthorizeDto = async (c: Context<typeConfig.Context>): Prom
+     ),
+     policy: c.req.query('policy') ?? undefined,
+     org: c.req.query('org') ?? undefined,
+-    rememberMe: c.req.query('remember_me') === 'true' ? true : undefined,
+   })
+   await validateUtil.dto(queryDto)
+ 
+@@ -72,7 +71,7 @@ export const parseGetAuthorizeDto = async (c: Context<typeConfig.Context>): Prom
+ export const createFullAuthorize = async (
+   c: Context<typeConfig.Context>, authInfo: typeConfig.AuthCodeBody,
+ ) => {
+-  if (authInfo.browserSessionId) await browserSession.extendForAuthorization(c, authInfo.user, authInfo.browserSessionId)
++  if (authInfo.browserSessionId && !authInfo.rememberUntil) await browserSession.extendForAuthorization(c, authInfo.user, authInfo.browserSessionId)
+   const authCode = genRandomString(128)
+   const { AUTHORIZATION_CODE_EXPIRES_IN: codeExpiresIn } = env(c)
+   await kvService.storeAuthCode(
+@@ -85,6 +84,7 @@ export const createFullAuthorize = async (
+       request: authInfo.request,
+       isFullyAuthorized: true,
+       browserSessionId: authInfo.browserSessionId,
++      rememberUntil: authInfo.rememberUntil,
+       requiresBrowserSession: authInfo.requiresBrowserSession,
+     },
+     codeExpiresIn,
+@@ -118,7 +118,7 @@ export const getAuthorize = async (c: Context<typeConfig.Context>) => {
+   const explicitForm = reauth || (c.req.path === routeConfig.OauthRoute.Login && (screen === 'signup' || screen === 'reset'))
+ 
+   let activeSsoSession = !explicitForm && stored && stored.request.clientId === queryDto.clientId
+-    ? { appId: stored.appId, appName: stored.appName, user: stored.user, browserSessionId: stored.browserSessionId }
++    ? { appId: stored.appId, appName: stored.appName, user: stored.user, browserSessionId: stored.browserSessionId, rememberUntil: stored.rememberUntil }
+     : null
+ 
+   if (!explicitForm && !activeSsoSession && (!queryDto.policy || !queryDto.policy.startsWith(oauthDto.Policy.SamSso)) && (!queryDto.policy || !queryDto.policy.startsWith(oauthDto.Policy.Oidc))) {
+@@ -273,6 +273,8 @@ export const postTokenAuthCode = async (c: Context<typeConfig.Context>) => {
+ 
+   await authCodeHook.postTokenExchangeWithAuthCode()
+ 
++  if (authInfo.request.clientId === c.env.NACCOUNT_PORTAL_CLIENT_ID && c.req.header('X-NAccount-Portal') === '1' &&
++    c.req.header('Origin') === c.env.AUTH_SERVER_URL.replace(/\/$/, '')) clearPortalKeyCookie(c)
+   return c.json(result)
+ }
+ 
+@@ -383,6 +385,7 @@ export const getLogout = async (c: Context<typeConfig.Context>) => {
+ 
+   // This public redirect only clears this browser's cookie; remote revocation requires authenticated POST/DELETE.
+   sessionService.removeAuthInfoSession(c)
++  clearPortalKeyCookie(c)
+ 
+   const state = c.req.query('state')
+   if (state) {
+diff --git a/server/src/middlewares/setup.ts b/server/src/middlewares/setup.ts
+index 2fc34147b42278f1896f19bf9843ddbef79344a6..3ea9ed100dc538c440477bf6f6e9e7c2c9a888d1 100644
+--- a/server/src/middlewares/setup.ts
++++ b/server/src/middlewares/setup.ts
+@@ -2,10 +2,9 @@ import {
+   Context, Next,
+ } from 'hono'
+ import { env } from 'hono/adapter'
+-import { setCookie } from 'hono/cookie'
+ import { cors } from 'hono/cors'
+ import {
+-  CookieStore, encrypt, sessionMiddleware,
++  CookieStore, sessionMiddleware,
+   type SessionData,
+ } from 'hono-sessions'
+ import {
+@@ -14,26 +13,21 @@ import {
+ import {
+   loggerUtil, requestUtil,
+ } from 'utils'
+-import { kvService } from 'services'
++import { kvService, sessionService } from 'services'
+ import { timed } from 'utils/timing'
+ 
+-const REMEMBER_ME_KEY = 'naccount-remember-me'
+-const REMEMBER_ME_SECONDS = 30 * 86400
+-
+ class RememberableCookieStore extends CookieStore {
+   async persistSessionData(c: Context, sessionData: SessionData) {
+-    if (sessionData._data[REMEMBER_ME_KEY]?.value !== true) {
+-      await super.persistSessionData(c, sessionData)
+-      return
++    const primary = sessionData._data[sessionService.PRIMARY_SSO_KEY]?.value
++    if (primary?.rememberMe && Number.isSafeInteger(primary.expiresOn)) {
++      // This store belongs to a single request; never carry Max-Age across users.
++      const maxAge = Math.max(0, primary.expiresOn - Math.floor(Date.now() / 1000))
++      this.cookieOptions = { ...this.cookieOptions, maxAge }
+     }
+-    if (!this.encryptionKey) throw new Error('SESSION_ENCRYPTION_KEY_REQUIRED')
+-    const value = await encrypt(this.encryptionKey, JSON.stringify(sessionData))
+-    setCookie(c, this.sessionCookieName, value, { ...this.cookieOptions, maxAge: REMEMBER_ME_SECONDS })
++    await super.persistSessionData(c, sessionData)
+   }
+ }
+ 
+-const store = new RememberableCookieStore()
+-
+ // These handlers use bearer tokens or their own one-time proofs, never the SSO session.
+ // New authentication routes outside the token/proof-only account and bearer API namespaces keep the session guard.
+ const statelessPaths = new Set<string>([
+@@ -61,13 +55,14 @@ export const session = async (
+   const secret = await timed(c, 'session-key', () => kvService.getSessionSecret(c))
+ 
+   const session = sessionMiddleware({
+-    store,
++    store: new RememberableCookieStore(),
+     encryptionKey: secret,
+-    expireAfterSeconds: Math.max(Number(expiresIn), REMEMBER_ME_SECONDS),
++    expireAfterSeconds: Math.max(Number(expiresIn), sessionService.REMEMBER_ME_SECONDS),
+     cookieOptions: {
+       sameSite: 'Lax',
+       path: '/',
+       httpOnly: true,
++      secure: c.req.url.startsWith('https:'),
+     },
+   })
+   return session(
+diff --git a/server/src/pages/Main.tsx b/server/src/pages/Main.tsx
+index e171c81bdd86a296a1b0e8e5acaee4e245973bf2..9d0f392d22c13e9ba4938bd726c371e460871c16 100644
+--- a/server/src/pages/Main.tsx
++++ b/server/src/pages/Main.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useMemo } from 'hono/jsx/dom'
++import { useEffect, useMemo, useState } from 'hono/jsx/dom'
+ import {
+   useLocale, useInitialProps, useCurrentView,
+   View,
+@@ -44,6 +44,9 @@ const Main = () => {
+     return () => clearActiveAuthRuntime(runtime)
+   }, [runtime])
+   const { initialProps } = useInitialProps()
++  // Recovery-code sign-in is a separate view in the same interactive attempt.
++  const [rememberMe, setRememberMe] = useState(false)
++  const signInOptions = { rememberMe, onRememberMeChange: setRememberMe }
+ 
+   const {
+     locale, handleSwitchLocale,
+@@ -114,7 +117,7 @@ const Main = () => {
+ 
+   if (runtime) return <div class='embedded-auth auth-content' lang={locale}>
+     {initialProps.enableLocaleSelector && initialProps.locales.length > 1 && <div class='auth-locale'><LocaleSelector locale={locale} locales={initialProps.locales} onChange={handleSwitchLocale} /></div>}
+-    <CurrentView locale={locale} onSwitchView={handleSwitchView} />
++    <CurrentView locale={locale} onSwitchView={handleSwitchView} {...signInOptions} />
+   </div>
+ 
+   return (
+@@ -129,6 +132,7 @@ const Main = () => {
+       <CurrentView
+         locale={locale}
+         onSwitchView={handleSwitchView}
++        {...signInOptions}
+       />
+     </Layout>
+   )
+diff --git a/server/src/pages/account/Account.test.tsx b/server/src/pages/account/Account.test.tsx
+index 5c50cdb7e12a035777e341f4b54eb78a32aedff5..7e48f513f9daf5c65703ca6189897391f9531293 100644
+--- a/server/src/pages/account/Account.test.tsx
++++ b/server/src/pages/account/Account.test.tsx
+@@ -9,6 +9,7 @@ vi.mock('./SocialAccounts', () => ({ default: vi.fn(() => <section>Social accoun
+ vi.mock('./auth', async (original) => ({
+   ...await original<typeof import('./auth')>(),
+   request: vi.fn(), restore: vi.fn(), profile: vi.fn(), authorize: vi.fn(), logout: vi.fn(),
++  renewalFor: vi.fn(), renew: vi.fn(),
+ }))
+ const config: auth.PortalConfig = {
+   clientId: 'portal', serverUri: 'https://auth.example.test', redirectUri: 'https://auth.example.test/account',
+@@ -169,6 +170,21 @@ describe('ordinary-user account center', () => {
+     expect(vi.mocked(SocialAccounts).mock.calls.at(-1)?.[0].initialStatus).toEqual(social)
+     expect(auth.request).not.toHaveBeenCalled()
+   })
++  it('renews a remembered key in the open tab and keeps the renewed card read-only', async () => {
++    const card = { authId: 'owner', email: null, emailVerified: false, keyExpiresAt: Date.now() + 300000 }
++    vi.mocked(auth.restore).mockResolvedValue('short')
++    vi.mocked(auth.profile).mockResolvedValueOnce(card).mockResolvedValueOnce({ ...card, nickname: 'After renewal' })
++    vi.mocked(auth.renewalFor).mockImplementation(access => ({ access, keySession: 'marker', keyDeadline: 1900000000000,
++      expiresAt: access === 'short' ? Date.now() : card.keyExpiresAt }))
++    vi.mocked(auth.renew).mockResolvedValue('new')
++    root.render(<Account />)
++    await waitFor(() => expect(auth.renew).toHaveBeenCalledWith(config, expect.any(Function), 'marker'))
++    await waitFor(() => expect(container.textContent).toContain('After renewal'))
++    expect(container.textContent).toContain('自动续期至 ' + new Date(1900000000000).toLocaleString('zh'))
++    expect(auth.renew).toHaveBeenCalledTimes(1)
++    expect(auth.profile).toHaveBeenLastCalledWith(config, 'new')
++    expect(container.querySelector('nav')).toBeNull()
++  })
+   it('hides all account controls and vault deep links after key login', async () => {
+     window.history.replaceState(null, '', '/account#vault')
+     vi.mocked(auth.restore).mockResolvedValue('restricted')
+diff --git a/server/src/pages/account/Account.tsx b/server/src/pages/account/Account.tsx
+index eea493ca627c83613aa80cae249bf9ba79abf77d..5b5c32d303b592c715671643f6193d057bec36a2 100644
+--- a/server/src/pages/account/Account.tsx
++++ b/server/src/pages/account/Account.tsx
+@@ -76,8 +76,8 @@ export default function Account({ initialConfig }: { initialConfig?: Promise<aut
+         setConfig(nextConfig)
+         const result = new URLSearchParams(window.location.search).get('link_result')
+         if (result) window.history.replaceState(null, '', window.location.pathname + window.location.hash)
+-        const restored = await auth.restore(nextConfig)
+-        const token = restored ?? (typeof auth.restoreFromSso === 'function' ? await auth.restoreFromSso(nextConfig, () => !cancelled) : null)
++        const restored = await auth.restore(nextConfig, undefined, () => !cancelled)
++        const token = restored ?? await auth.restoreFromSso(nextConfig, () => !cancelled)
+         if (cancelled) return
+         const nextUser = token ? await auth.profile(nextConfig, token) : null
+         if (!cancelled) {
+@@ -174,18 +174,44 @@ export default function Account({ initialConfig }: { initialConfig?: Promise<aut
+ 
+   const sections = { profile: t.navProfile, apps: t.navApps, vault: t.navVault }
+   const expires = user?.keyExpiresAt
++  const grant = accessToken ? auth.renewalFor(accessToken) : null
+   useEffect(() => {
+-    if (!expires) return
+-    const timer = setTimeout(() => signedOut(errors.SESSION_EXPIRED), Math.max(0, expires - Date.now()))
+-    return () => clearTimeout(timer)
+-  }, [expires])
++    if (!config || !accessToken || !user) return
++    const deadline = grant?.expiresAt ?? expires
++    if (!deadline) return
++    let active = true
++    const canRenew = expires ? !!grant?.keySession : !!grant
++    const remaining = deadline - Date.now()
++    const renew = async () => {
++      try {
++        const next = canRenew ? await auth.renew(config, () => active, grant?.keySession) : null
++        if (!active) return
++        if (!next) { signedOut(errors.SESSION_EXPIRED); return }
++        if (expires) {
++          const card = await auth.profile(config, next)
++          if (!active) return
++          if (!card.keyExpiresAt || card.authId !== user.authId) { signedOut(errors.SESSION_EXPIRED); return }
++          setUser(card)
++        }
++        setAccessToken(next)
++      } catch (cause) {
++        if (!active) return
++        signedOut('')
++        setError(errors[cause instanceof auth.PortalError ? cause.code : 'REQUEST_FAILED'])
++      }
++    }
++    const timer = setTimeout(() => { void renew() }, Math.max(0, remaining - (canRenew && remaining > 30000 ? 30000 : 0)))
++    return () => { active = false; clearTimeout(timer) }
++  }, [config, accessToken, expires, user?.authId])
+   if (user && expires) return <div class='naccount guest key-session' lang={locale}>
+     <main class='layout'><div class='page-content'><section class='entry-card'>
+       <div class='identity-strip'><h1>{user.nickname || 'NAccount'}</h1></div>
+       <p class='card-id'>ID: {user.authId}</p>
+       {user.signature && <p>{user.signature}</p>}
+-      <p class='key-expiry'><Icon name='vault' />{locale === 'zh' ? '密钥登录 · 只读，有效至 ' : 'API key · Read only until '}{new Date(expires).toLocaleTimeString(locale)}</p>
+-      <div class='entry-actions'><button class='btn' onClick={() => { auth.clearSession(); signedOut('') }}>{t.logout}</button></div>
++      <p class='key-expiry'><Icon name='vault' />{grant?.keyDeadline
++        ? (locale === 'zh' ? '密钥登录 · 只读，自动续期至 ' : 'API key · Read only, auto-renews until ') + new Date(grant.keyDeadline).toLocaleString(locale)
++        : (locale === 'zh' ? '密钥登录 · 只读，有效至 ' : 'API key · Read only until ') + new Date(expires).toLocaleTimeString(locale)}</p>
++      <div class='entry-actions'><button class='btn' onClick={() => { signedOut(''); void run(() => auth.logoutKey(config!, accessToken!)) }}>{t.logout}</button></div>
+     </section></div></main>
+   </div>
+   return <div class={`naccount ${user ? 'workspace' : 'guest'}`} lang={locale}>
+diff --git a/server/src/pages/account/AuthDialog.test.tsx b/server/src/pages/account/AuthDialog.test.tsx
+index 9aa60fdc2427e2f6fcf7d7d7ef01430a66aea0b6..091931bb5190ea171aac98ae9944a0b88c409b1c 100644
+--- a/server/src/pages/account/AuthDialog.test.tsx
++++ b/server/src/pages/account/AuthDialog.test.tsx
+@@ -5,6 +5,7 @@ import { fireEvent, getByRole, waitFor } from '@testing-library/dom'
+ import AuthDialog from './AuthDialog'
+ import * as auth from './auth'
+ import { View } from '../hooks'
++import { signIn as signInText } from '../tools/locale'
+ // Transform the real forms during collection, outside Testing Library's interaction timeout.
+ // AccountLoading.test.tsx covers the cold import boundary separately.
+ import '../Main'
+@@ -59,6 +60,30 @@ async function signIn() {
+ const success = { redirectUri: config.redirectUri, state: 'state', code: 'code' }
+ 
+ describe('embedded portal authentication', () => {
++  it('keeps the choice when switching to the recovery-code view', async () => {
++    vi.mocked(auth.request).mockResolvedValueOnce({ initialProps: { ...initialProps, allowRecoveryCode: true }, locale: 'en' })
++    fetchMock.mockResolvedValue(Response.json(success))
++    mount()
++    fireEvent.click(await waitFor(() => getByRole(container, 'checkbox')))
++    fireEvent.click(getByRole(container, 'button', { name: signInText.recoveryCode.en }))
++    await waitFor(() => expect(container.querySelector('#form-recoveryCode')).toBeTruthy())
++    fireEvent.input(container.querySelector('#form-email')!, { target: { value: 'user@example.test' } })
++    fireEvent.input(container.querySelector('#form-recoveryCode')!, { target: { value: 'fixture-code' } })
++    await new Promise((done) => setTimeout(done, 0))
++    fireEvent(container.querySelector('form')!, new CustomEvent('submit', { bubbles: true, cancelable: true, detail: {} }))
++    await waitFor(() => expect(authenticated).toHaveBeenCalled())
++    expect(JSON.parse(fetchMock.mock.calls[0][1].body).rememberMe).toBe(true)
++  })
++  it('submits the selected remember option through the actual password form', async () => {
++    fetchMock.mockResolvedValue(Response.json(success))
++    mount()
++    const checkbox = await waitFor(() => getByRole(container, 'checkbox')) as HTMLInputElement
++    expect(checkbox.checked).toBe(false)
++    fireEvent.click(checkbox)
++    await signIn()
++    await waitFor(() => expect(authenticated).toHaveBeenCalled())
++    expect(JSON.parse(fetchMock.mock.calls[0][1].body).rememberMe).toBe(true)
++  })
+   it('keeps just the email when returning from the password step without restarting authorization', async () => {
+     vi.mocked(auth.request).mockResolvedValueOnce({ initialProps: { ...initialProps, githubClientId: 'github', allowPasskey: true }, locale: 'en' })
+     mount()
+diff --git a/server/src/pages/account/auth.test.ts b/server/src/pages/account/auth.test.ts
+index 8f32d2f5523fde337c23aa4ac5a74642b3f35229..e66d959b946c3d06e2a82725e09f2b3e6ed54934 100644
+--- a/server/src/pages/account/auth.test.ts
++++ b/server/src/pages/account/auth.test.ts
+@@ -1,6 +1,6 @@
+ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
+ import { webcrypto } from 'node:crypto'
+-import { authorize, clearSession, restore, request, profile, logout, type PortalConfig } from './auth'
++import { authorize, clearSession, restore, restoreFromSso, renew, renewalFor, request, profile, logout, logoutKey, type PortalConfig } from './auth'
+ 
+ const config: PortalConfig = {
+   clientId: 'portal-only', serverUri: 'https://auth.example.test',
+@@ -8,12 +8,14 @@ const config: PortalConfig = {
+ }
+ const transactionKey = 'naccount.portal.transaction'
+ const refreshKey = 'naccount.portal.refresh'
++const hintKey = 'naccount.portal.sso_hint'
+ const fetchMock = vi.fn()
+ const assign = vi.fn()
+ const replaceState = vi.fn()
+ 
+ beforeEach(() => {
+   sessionStorage.clear()
++  clearSession()
+   fetchMock.mockReset()
+   assign.mockReset()
+   replaceState.mockReset()
+@@ -29,6 +31,55 @@ function callback(overrides = {}, query = '?code=code&state=state') {
+ }
+ 
+ describe('portal authorization boundaries', () => {
++  it('recovers after a browser restart with a fresh silent PKCE flow and renews in the open tab', async () => {
++    callback()
++    fetchMock.mockResolvedValueOnce(Response.json({ access_token: 'first', refresh_token: 'private' }))
++    await restore(config)
++    expect(localStorage.getItem(hintKey)).toBe(config.clientId)
++    sessionStorage.clear()
++    window.location.search = ''
++    expect(await restore(config)).toBeNull()
++    fetchMock.mockImplementationOnce((url: string) => {
++      const params = new URL(url).searchParams
++      expect(params.get('prompt')).toBe('none')
++      expect(params.get('code_challenge_method')).toBe('S256')
++      return Response.json({ authenticated: true, code: 'silent', state: params.get('state') })
++    }).mockResolvedValueOnce(Response.json({ access_token: 'next', refresh_token: 'fresh', expires_in: 1800 }))
++    expect(await restoreFromSso(config)).toBe('next')
++    expect(renewalFor('next')!.expiresAt).toBeGreaterThan(Date.now() + 1700000)
++    fetchMock.mockResolvedValueOnce(Response.json({ access_token: 'renewed', expires_in: 1800 }))
++    expect(await renew(config, () => true)).toBe('renewed')
++    expect(new URLSearchParams(fetchMock.mock.calls[3][1].body).get('refresh_token')).toBe('fresh')
++  })
++  it('resumes and logs out a restricted key without storing a bearer credential or probing normal SSO', async () => {
++    callback()
++    const id = 'm'.repeat(43)
++    const result = { access_token: 'restricted', portal_key_session: id, expires_in: 300, portal_key_expires_on: 1900000000 }
++    fetchMock.mockResolvedValueOnce(Response.json(result))
++    await restore(config)
++    expect(fetchMock.mock.calls[0][1].headers['X-NAccount-Portal']).toBe('1')
++    expect(localStorage.getItem(hintKey)).toBe(`key:${config.clientId}:${id}`)
++    expect(sessionStorage.getItem(refreshKey)).toBeNull()
++    sessionStorage.clear()
++    fetchMock.mockResolvedValueOnce(Response.json({ ...result, access_token: 'renewed' }))
++    expect(await restoreFromSso(config)).toBe('renewed')
++    expect(renewalFor('renewed')?.keyDeadline).toBe(1900000000000)
++    expect(fetchMock.mock.calls[1][1].headers['X-NAccount-Key-Session']).toBe(id)
++    fetchMock.mockResolvedValueOnce(Response.json({ success: true }))
++    await logoutKey(config, 'renewed')
++    expect(await restoreFromSso(config)).toBeNull()
++    expect(fetchMock.mock.calls.slice(1).map(([url, init]) => [url, init.method])).toEqual(
++      ['POST', 'DELETE'].map(method => [`${config.serverUri}/account/api/key-session`, method]))
++  })
++  it('keeps the hint on network errors but stops after revocation, without falling back to another identity', async () => {
++    localStorage.setItem(hintKey, `key:${config.clientId}:${'m'.repeat(43)}`)
++    fetchMock.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(new Response('', { status: 403 }))
++    await expect(restoreFromSso(config)).rejects.toMatchObject({ code: 'NETWORK_ERROR' })
++    expect(await restoreFromSso(config)).toBeNull()
++    expect(localStorage.getItem(hintKey)).toBeNull()
++    expect(await restoreFromSso(config)).toBeNull()
++    expect(fetchMock).toHaveBeenCalledTimes(2)
++  })
+   it('does not persist tokens after an embedded flow is cancelled', async () => {
+     callback()
+     fetchMock.mockResolvedValue(Response.json({ access_token: 'access', refresh_token: 'refresh' }))
+diff --git a/server/src/pages/account/auth.ts b/server/src/pages/account/auth.ts
+index 6a058f77c45d3cb9205ad06d12f62b7764d13aca..d74766c4573f08728835e750921dad42b9e367f5 100644
+--- a/server/src/pages/account/auth.ts
++++ b/server/src/pages/account/auth.ts
+@@ -63,15 +63,16 @@ const setSsoHint = (clientId: string | null) => {
+   } catch { /* Ignore storage restrictions in isolated test sandboxes. */ }
+ }
+ 
+-const hasSsoHint = (clientId: string): boolean => {
++const ssoHint = () => {
+   try {
+-    return localStorage.getItem(ssoHintKey) === clientId
++    return localStorage.getItem(ssoHintKey)
+   } catch {
+-    return false
++    return null
+   }
+ }
+ 
+ export const clearSession = () => {
++  grant = null
+   sessionStorage.removeItem(refreshKey)
+   sessionStorage.removeItem(transactionKey)
+   setSsoHint(null)
+@@ -113,30 +114,79 @@ export async function authorize(config: PortalConfig, policy?: string, signup =
+   window.location.assign((await beginAuthorization(config, policy, signup)).href)
+ }
+ 
+-interface Tokens { access_token: string; refresh_token?: string }
++interface Tokens {
++  access_token: string; expires_in?: number; refresh_token?: string;
++  portal_key_session?: string; portal_key_expires_on?: number;
++}
++let grant: { access: string; expiresAt: number; keySession?: string; keyDeadline?: number } | null = null
++
++export const renewalFor = (access: string) => grant?.access === access ? grant : null
++
++function acceptToken(result: Tokens) {
++  if (!result.access_token || typeof result.access_token !== 'string') throw new PortalError('REQUEST_FAILED')
++  if (result.portal_key_session !== undefined && (!/^[\w-]{43}$/.test(result.portal_key_session) ||
++    !Number.isSafeInteger(result.portal_key_expires_on))) throw new PortalError('REQUEST_FAILED')
++  // A skewed client clock must not cause an immediate loop of refresh requests.
++  grant = result.expires_in && Number.isSafeInteger(result.expires_in) && result.expires_in > 0
++    ? { access: result.access_token, expiresAt: Date.now() + result.expires_in * 1000, keySession: result.portal_key_session,
++      keyDeadline: result.portal_key_session ? result.portal_key_expires_on! * 1000 : undefined } : null
++  return result.access_token
++}
++
++const keyHint = (config: PortalConfig, id: string) => `key:${config.clientId}:${id}`
++const keyRequest = (config: PortalConfig, id: string, method: 'POST' | 'DELETE') =>
++  request<Tokens>(`${config.serverUri}/account/api/key-session`, {
++    method, headers: { 'X-NAccount-Key-Session': id }, credentials: 'same-origin', redirect: 'error',
++  })
++
++async function restoreKey(config: PortalConfig, id: string, active: () => boolean) {
++  if (!active() || !/^[\w-]{43}$/.test(id) || ssoHint() !== keyHint(config, id)) return null
++  try {
++    const result = await keyRequest(config, id, 'POST')
++    if (!active() || result.portal_key_session !== id || ssoHint() !== keyHint(config, id)) return null
++    return acceptToken(result)
++  } catch (error) {
++    if (!(error instanceof PortalError) || ![400, 401, 403].includes(error.status ?? 0)) throw error
++    if (active() && ssoHint() === keyHint(config, id)) setSsoHint(null)
++    return null
++  }
++}
++
++export async function logoutKey(config: PortalConfig, access: string) {
++  const id = renewalFor(access)?.keySession
++  const hint = ssoHint()
++  if (id && hint && hint !== keyHint(config, id)) return
++  clearSession()
++  if (id) await keyRequest(config, id, 'DELETE')
++}
+ 
+ async function token(config: PortalConfig, data: Record<string, string>, active = () => true) {
+   const result = await request<Tokens>(`${config.serverUri}/oauth2/v1/token`, {
+-    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+-    body: new URLSearchParams(data).toString(),
++    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-NAccount-Portal': '1' },
++    body: new URLSearchParams({ ...data, client_id: config.clientId }).toString(),
+   })
+   if (!active()) throw new PortalError('INVALID_CALLBACK')
+-  if (!result.access_token || typeof result.access_token !== 'string') throw new PortalError('REQUEST_FAILED')
+-  if (result.refresh_token && typeof result.refresh_token === 'string') {
++  const access = acceptToken(result)
++  if (result.portal_key_session) {
++    setSsoHint(keyHint(config, result.portal_key_session))
++  } else if (result.refresh_token && typeof result.refresh_token === 'string') {
+     sessionStorage.setItem(refreshKey, JSON.stringify({ clientId: config.clientId, token: result.refresh_token }))
+     setSsoHint(config.clientId)
+-  }
+-  return result.access_token
++  } else if (data.grant_type === 'authorization_code') setSsoHint(null)
++  return access
+ }
+ 
+ export async function restoreFromSso(config: PortalConfig, active = () => true): Promise<string | null> {
+-  if (!hasSsoHint(config.clientId)) return null
++  const hint = ssoHint()
++  if (hint?.startsWith(keyHint(config, ''))) return restoreKey(config, hint.slice(keyHint(config, '').length), active)
++  if (hint !== config.clientId) return null
+   try {
+     const url = await beginAuthorization(config, undefined, false, active)
+     url.searchParams.set('prompt', 'none')
+     const probe = await request<{ authenticated: boolean; code?: string; state?: string }>(url.href, {
+       headers: { Accept: 'application/json' },
+     })
++    if (!active()) return null
+     if (!probe.authenticated || !probe.code || !probe.state) {
+       cancelAuthorization()
+       setSsoHint(null)
+@@ -146,10 +196,10 @@ export async function restoreFromSso(config: PortalConfig, active = () => true):
+     callback.searchParams.set('code', probe.code)
+     callback.searchParams.set('state', probe.state)
+     return await restore(config, callback, active)
+-  } catch {
++  } catch (error) {
++    if (!active()) return null
+     cancelAuthorization()
+-    setSsoHint(null)
+-    return null
++    throw error
+   }
+ }
+ 
+@@ -176,12 +226,17 @@ export async function restore(config: PortalConfig, callback?: URL, active = ()
+       redirect_uri: config.redirectUri, code_verifier: transaction.verifier,
+     }, active)
+   }
++  return renew(config, active)
++}
++
++export async function renew(config: PortalConfig, active: () => boolean, keySession?: string) {
++  if (keySession) return restoreKey(config, keySession, active)
+   const refresh = refreshFor(config)
+   if (!refresh) return null
+   try {
+-    return await token(config, { grant_type: 'refresh_token', refresh_token: refresh })
++    return await token(config, { grant_type: 'refresh_token', refresh_token: refresh }, active)
+   } catch (error) {
+-    if (error instanceof PortalError && ['SESSION_EXPIRED', 'REQUEST_FAILED'].includes(error.code)) clearSession()
++    if (active() && error instanceof PortalError && [400, 401, 403].includes(error.status ?? 0)) clearSession()
+     throw error
+   }
+ }
+diff --git a/server/src/pages/blocks/SignIn.tsx b/server/src/pages/blocks/SignIn.tsx
+index 52489157c1203d6997835cf8ef68ef0741dfe284..c3516648ab1f0112f5f99172f99e1725f2ca0704 100644
+--- a/server/src/pages/blocks/SignIn.tsx
++++ b/server/src/pages/blocks/SignIn.tsx
+@@ -103,10 +103,10 @@ const SignIn = (props: SignInProps) => {
+     </div>
+     {appBanners.map((banner) => <Banner key={banner.id} type={banner.type}
+       text={banner.locales.find((entry) => entry.locale === locale)?.value || banner.text} />)}
+-    <label class='flex items-center gap-2 text-sm'>
++    {params.policy === 'sign_in_or_sign_up' && <label class='flex items-center gap-2 text-sm'>
+       <input type='checkbox' checked={rememberMe ?? false} onChange={(event) => onRememberMeChange?.((event.currentTarget as HTMLInputElement).checked)} />
+       {signIn.rememberMe[locale]}
+-    </label>
++    </label>}
+     {current === 'choose' ? <>
+       <SubmitError error={submitError} />
+       <section class='auth-methods' inert={busy}>
+diff --git a/server/src/pages/tools/param.ts b/server/src/pages/tools/param.ts
+index e84b02af5c74c4fe9a5aa18eedb3264def291ec7..be51982947accfd888603bcf67a8366b3fc88b08 100644
+--- a/server/src/pages/tools/param.ts
++++ b/server/src/pages/tools/param.ts
+@@ -88,7 +88,6 @@ export const getAuthorizeParams = (runtime: AuthRuntime | null = getActiveAuthRu
+     codeChallengeMethod: 'code_challenge_method' in params ? String(params.code_challenge_method) : '',
+     org: 'org' in params ? String(params.org) : '',
+     scope: 'scope' in params ? String(params.scope) : '',
+-    rememberMe: 'remember_me' in params ? String(params.remember_me) === 'true' : undefined,
+   }
+ }
+ 
+diff --git a/server/src/pages/views/RecoveryCodeSignIn.tsx b/server/src/pages/views/RecoveryCodeSignIn.tsx
+index 57a5b73944f77be02a2d7b7fb783abd36c97b77c..a91f7d8588daef59c59f1f6bfc60f2f0e888732e 100644
+--- a/server/src/pages/views/RecoveryCodeSignIn.tsx
++++ b/server/src/pages/views/RecoveryCodeSignIn.tsx
+@@ -6,15 +6,17 @@ import { getAuthorizeParams } from 'pages/tools/param'
+ import { RecoveryCodeSignIn as RecoveryCodeSignInBlock } from 'pages/blocks'
+ 
+ export interface RecoveryCodeSignInProps {
++  rememberMe: boolean;
+   locale: typeConfig.Locale;
+   onSwitchView: (view: View, response?: any) => void;
+ }
+ 
+ const RecoveryCodeSignIn = ({
++  rememberMe,
+   locale,
+   onSwitchView,
+ }: RecoveryCodeSignInProps) => {
+-  const params = getAuthorizeParams()
++  const params = { ...getAuthorizeParams(), rememberMe }
+ 
+   const {
+     submitError, handleSubmitError,
+diff --git a/server/src/pages/views/SignIn.tsx b/server/src/pages/views/SignIn.tsx
+index 08692b4245fc0539460b06fa11db9376cafb716c..b1bf518f0b99f4acff9922df34a7d591c118f98a 100644
+--- a/server/src/pages/views/SignIn.tsx
++++ b/server/src/pages/views/SignIn.tsx
+@@ -1,4 +1,3 @@
+-import { useState } from 'hono/jsx'
+ import { typeConfig } from 'configs'
+ import {
+   View, useSubmitError, useSignInForm,
+@@ -9,16 +8,18 @@ import { getAuthorizeParams } from 'pages/tools/param'
+ import { SignIn as SignInBlock } from 'pages/blocks'
+ 
+ export interface PasswordViewProps {
++  rememberMe: boolean;
++  onRememberMeChange: (value: boolean) => void;
+   locale: typeConfig.Locale;
+   onSwitchView: (view: View, response?: any) => void;
+ }
+ 
+ const SignIn = ({
++  rememberMe, onRememberMeChange,
+   locale,
+   onSwitchView,
+ }: PasswordViewProps) => {
+   const { initialProps } = useInitialProps()
+-  const [rememberMe, setRememberMe] = useState(false)
+   const params = { ...getAuthorizeParams(), rememberMe }
+ 
+   const {
+@@ -76,7 +77,7 @@ const SignIn = ({
+       magicLinkSent={magicLinkSent}
+       appBanners={appBanners}
+       rememberMe={rememberMe}
+-      onRememberMeChange={setRememberMe}
++      onRememberMeChange={onRememberMeChange}
+     />
+   )
+ }
+diff --git a/server/src/routes/account.tsx b/server/src/routes/account.tsx
+index fec693a3329d3403f401577e1ead7146fed2b609..859bf25f71779574e89bbf7f9815c18b9a55444e 100644
+--- a/server/src/routes/account.tsx
++++ b/server/src/routes/account.tsx
+@@ -11,6 +11,7 @@ import * as security from 'services/accountSecurity'
+ import * as browserSession from 'services/browserSession'
+ import { activity } from 'services/accountActivity'
+ import { verifyEmail } from 'services/accountEmail'
++import { portalKeySession } from 'services/apiKeyLogin'
+ 
+ // This surface never resolves or exposes the administrator application's secret.
+ const account = new Hono<typeConfig.Context>()
+@@ -22,7 +23,7 @@ account.onError((error, c) => {
+     return c.json({ error: message }, status)
+   }
+   if (
+-    ['/account/api/profile', '/account/api/profile/avatar', '/account/api/apps', '/account/api/sessions'].includes(c.req.path) ||
++    ['/account/api/key-session', '/account/api/profile', '/account/api/profile/avatar', '/account/api/apps', '/account/api/sessions'].includes(c.req.path) ||
+     c.req.path.startsWith('/account/api/apps/') ||
+     c.req.path.startsWith('/account/api/sessions/') ||
+     c.req.path.startsWith('/account/api/browser-sessions')
+@@ -66,6 +67,8 @@ account.get('/account/config', async (c) => {
+   })
+ })
+ 
++account.post('/account/api/key-session', portalKeySession)
++account.delete('/account/api/key-session', portalKeySession)
+ account.get('/account/api/social', authMiddleware.spaProfile, social.status)
+ account.post('/account/api/security/verify-email', bodyLimit({ maxSize: 512 }), authMiddleware.spaProfile, verifyEmail)
+ account.get('/account/api/profile', authMiddleware.spaProfile, card.profile)
+diff --git a/server/src/services/accountProfile.ts b/server/src/services/accountProfile.ts
+index 9b11e34ab145520154d90a35c4375a43ee29ae1c..9f78f86d58d3059c57e2dc3970feb1fba65b8cc1 100644
+--- a/server/src/services/accountProfile.ts
++++ b/server/src/services/accountProfile.ts
+@@ -201,7 +201,7 @@ export const sessions = async (c: Context<typeConfig.Context>) => {
+         sessionId: item.sessionId,
+         clientId: item.clientId!,
+         appName: appNames.get(item.clientId!) ?? item.clientId!,
+-        createdAt: Math.max(0, item.expiredAt! - ttl),
++        createdAt: item.issuedAt ?? Math.max(0, item.expiredAt! - ttl),
+         expiresAt: item.expiredAt!,
+       }))
+       .sort((a, b) => b.createdAt - a.createdAt),
+diff --git a/server/src/services/apiKeyLogin.ts b/server/src/services/apiKeyLogin.ts
+index c7937156ec859b0c685d952e35312ac690032fe0..685d86a9749f745cfbef2422feef392e1027fed4 100644
+--- a/server/src/services/apiKeyLogin.ts
++++ b/server/src/services/apiKeyLogin.ts
+@@ -1,12 +1,20 @@
+ import type { oauthDto } from 'dtos'
++import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
+ import type { typeConfig } from 'configs'
+ import { jwtService } from 'services'
+-import type { PostTokenByRefreshTokenRes } from '@melody-auth/shared'
+ import { digest } from './accountActor'
+ import { enforceLimits } from './accountSecurity'
+ import * as kvService from './kv'
+ import { C, deny, findKey, KeyRow, Kind, randomSecret, resolveGrant } from './apiKeyPolicy'
+ 
++const portalCookie = '__Host-naccount-key-session'
++const cookieOptions = { secure: true, httpOnly: true, sameSite: 'Strict', path: '/' } as const
++const sameOrigin = (c: C) => c.req.header('Origin') === c.env.AUTH_SERVER_URL.replace(/\/$/, '')
++
++export function clearPortalKeyCookie(c: C) {
++  if (getCookie(c, portalCookie)) deleteCookie(c, portalCookie, cookieOptions)
++}
++
+ async function authenticate(c: C, kind: Kind) {
+   const ip = await digest(c.req.header('CF-Connecting-IP') ?? 'local')
+   await enforceLimits(c, [{ bucket: 'key-login:' + ip, maximum: 60, duration: 60000 }])
+@@ -22,7 +30,7 @@ async function authenticate(c: C, kind: Kind) {
+ async function issue(c: C, key: KeyRow, grant: Awaited<ReturnType<typeof resolveGrant>>, rememberMe = false, existingRefreshToken?: string, existingRefreshExpiresAt?: number) {
+   const login = key.kind === 'login'
+   const iat = Math.floor(Date.now() / 1000)
+-  const exp = Math.min(iat + 300, iat + Number(c.env.SPA_ACCESS_TOKEN_EXPIRES_IN || 300),
++  const exp = Math.min(iat + 300, iat + Number(c.env.SPA_ACCESS_TOKEN_EXPIRES_IN || 300), existingRefreshExpiresAt ?? Infinity,
+     key.expiresAt === null ? Infinity : Math.floor(key.expiresAt / 1000))
+   if (!Number.isSafeInteger(exp) || exp <= iat) deny()
+   const scope = grant.scopes.join(' ')
+@@ -50,8 +58,8 @@ async function issue(c: C, key: KeyRow, grant: Awaited<ReturnType<typeof resolve
+     const expiresOn = iat + lifetime
+     if (!existingRefreshToken) await kvService.storeRefreshToken(c.env.KV, refreshToken, {
+       authId: key.authId, securityVersion: key.securityVersion, clientId: grant.clientId, scope, roles: [],
+-      expiredAt: expiresOn, apiKeyId: key.id, apiKeyGeneration: key.generation,
+-    }, lifetime)
++      issuedAt: iat, expiredAt: expiresOn, apiKeyId: key.id, apiKeyGeneration: key.generation,
++    }, Math.max(60, lifetime))
+     refresh = { refresh_token: refreshToken, refresh_token_expires_in: lifetime, refresh_token_expires_on: expiresOn }
+   }
+   return { access_token: access, ...(identity ? { id_token: identity } : {}), ...(refresh ?? {}), token_type: 'Bearer' as const,
+@@ -97,14 +105,43 @@ export async function redeem(c: C, dto: oauthDto.PostTokenAuthCodeDto) {
+   if (key.kind !== 'login' || key.generation !== record.generation) deny()
+   const grant = await resolveGrant(c, key, record.clientId)
+   if (!grant.redirects.includes(dto.redirectUri)) deny()
+-  return c.json(await issue(c, key, grant, record.rememberMe === 1))
++  const tokens = await issue(c, key, grant, record.rememberMe === 1)
++  if (record.clientId === c.env.NACCOUNT_PORTAL_CLIENT_ID && sameOrigin(c) && c.req.header('X-NAccount-Portal') === '1') {
++    if (!tokens.refresh_token) clearPortalKeyCookie(c)
++    else {
++      // This restricted login is never an SSO identity. Only the same-origin portal can renew it.
++      setCookie(c, portalCookie, tokens.refresh_token, { ...cookieOptions, maxAge: tokens.refresh_token_expires_in })
++      return c.json(await portalTokens(tokens))
++    }
++  }
++  return c.json(tokens)
+ }
+ 
+-export async function refresh(c: C, refreshToken: string, body: typeConfig.RefreshTokenBody): Promise<PostTokenByRefreshTokenRes> {
+-  if (!body.apiKeyId || !Number.isSafeInteger(body.apiKeyGeneration)) deny()
++export async function refresh(c: C, refreshToken: string, body: typeConfig.RefreshTokenBody) {
++  if (!body.apiKeyId || !Number.isSafeInteger(body.apiKeyGeneration) || !Number.isSafeInteger(body.expiredAt)) deny()
+   const key = await findKey(c, 'id', body.apiKeyId)
+   if (key.kind !== 'login' || key.generation !== body.apiKeyGeneration || key.authId !== body.authId || key.userId !== Number(refreshToken.split('.', 1)[0]) ||
+     body.clientId.length === 0) deny()
+   const grant = await resolveGrant(c, key, body.clientId, body.scope)
+   return issue(c, key, grant, true, refreshToken, body.expiredAt)
+ }
++
++async function portalTokens(tokens: Awaited<ReturnType<typeof issue>>) {
++  if (!tokens.refresh_token) deny()
++  return { access_token: tokens.access_token, expires_in: tokens.expires_in, expires_on: tokens.expires_on,
++    portal_key_session: await digest(tokens.refresh_token), portal_key_expires_on: tokens.refresh_token_expires_on }
++}
++
++export async function portalKeySession(c: C) {
++  const token = getCookie(c, portalCookie)
++  if (!sameOrigin(c) || !token || !/^\d+\.nakc_[\w-]{43}$/.test(token) ||
++    c.req.header('X-NAccount-Key-Session') !== await digest(token)) deny()
++  const body = await kvService.getRefreshTokenBody(c, token)
++  if (!body.apiKeyId || !body.clientId || body.clientId !== c.env.NACCOUNT_PORTAL_CLIENT_ID) deny()
++  if (c.req.method === 'DELETE') {
++    await kvService.invalidRefreshToken(c.env.KV, token)
++    clearPortalKeyCookie(c)
++    return c.json({ success: true })
++  }
++  return c.json(await portalTokens(await refresh(c, token, body)))
++}
+diff --git a/server/src/services/jwt.ts b/server/src/services/jwt.ts
+index a75b88d2d724360405f6bca21a8e64e3ec5312d6..68cc645d5944b6f150d6d29461fc6537d3a3cf55 100644
+--- a/server/src/services/jwt.ts
++++ b/server/src/services/jwt.ts
+@@ -210,6 +210,7 @@ export const genAccessToken = async (
+   securityVersion = 0,
+   skipFreshCheck = false,
+   browserSessionId?: string,
++  grantDeadline?: number,
+ ) => {
+   const {
+     SPA_ACCESS_TOKEN_EXPIRES_IN,
+@@ -219,9 +220,11 @@ export const genAccessToken = async (
+ 
+   const isSpa = type === ClientType.SPA
+   if (isSpa && !skipFreshCheck) await freshUser(c, { authId: sub, securityVersion })
+-  const accessTokenExpiresIn = isSpa
+-    ? SPA_ACCESS_TOKEN_EXPIRES_IN
+-    : S2S_ACCESS_TOKEN_EXPIRES_IN
++  const configuredLifetime = isSpa ? SPA_ACCESS_TOKEN_EXPIRES_IN : S2S_ACCESS_TOKEN_EXPIRES_IN
++  if (grantDeadline !== undefined && (!Number.isSafeInteger(grantDeadline) || grantDeadline <= currentTimestamp)) {
++    throw new errorConfig.UnAuthorized(messageConfig.RequestError.WrongAccessToken)
++  }
++  const accessTokenExpiresIn = grantDeadline === undefined ? configuredLifetime : Math.min(configuredLifetime, grantDeadline - currentTimestamp)
+   const accessTokenExpiresAt = currentTimestamp + accessTokenExpiresIn
+   const accessTokenBody: typeConfig.AccessTokenBody = {
+     sub,
+diff --git a/server/src/services/oauth.ts b/server/src/services/oauth.ts
+index da1760eb135de2287d0c0b3d6b4745cbf61a944a..7a431df84ed2b7a4f09bbbcd79b627acd08408d1 100644
+--- a/server/src/services/oauth.ts
++++ b/server/src/services/oauth.ts
+@@ -148,6 +148,7 @@ export const handleAuthCodeTokenExchange = async (
+     authInfo.user.securityVersion ?? 0,
+     true,
+     authInfo.browserSessionId,
++    authInfo.rememberUntil,
+   )
+ 
+   const result: PostTokenByAuthCodeRes = {
+@@ -160,7 +161,9 @@ export const handleAuthCodeTokenExchange = async (
+   }
+ 
+   if (authorizedScopes.includes(Scope.OfflineAccess)) {
+-    const { SPA_REFRESH_TOKEN_EXPIRES_IN: refreshTokenExpiresIn } = env(c)
++    const refreshTokenExpiresIn = authInfo.rememberUntil === undefined
++      ? Number(env(c).SPA_REFRESH_TOKEN_EXPIRES_IN) : authInfo.rememberUntil - currentTimestamp
++    if (refreshTokenExpiresIn <= 0) throw new errorConfig.Forbidden(messageConfig.RequestError.WrongAuthCode)
+     const refreshToken = `${authInfo.user.id}.${genRandomString(128)}`
+     const refreshTokenExpiresAt = currentTimestamp + refreshTokenExpiresIn
+ 
+@@ -178,9 +181,10 @@ export const handleAuthCodeTokenExchange = async (
+         scope,
+         roles: userRoles,
+         expiredAt: refreshTokenExpiresAt,
++        ...(authInfo.rememberUntil ? { issuedAt: currentTimestamp } : {}),
+         ...(authInfo.browserSessionId ? { browserSessionId: authInfo.browserSessionId } : {}),
+       },
+-      refreshTokenExpiresIn,
++      Math.max(60, refreshTokenExpiresIn), // Workers KV minimum; the absolute deadline is enforced below.
+     )
+   }
+ 
+@@ -285,6 +289,9 @@ export const handleRefreshTokenTokenExchange = async (
+     c,
+     bodyDto.refreshToken,
+   )
++  if (!Number.isSafeInteger(refreshTokenBody.expiredAt) || refreshTokenBody.expiredAt <= timeUtil.getCurrentTimestamp()) {
++    throw new errorConfig.Forbidden(messageConfig.RequestError.WrongRefreshToken)
++  }
+   if (refreshTokenBody.apiKeyId !== undefined || refreshTokenBody.apiKeyGeneration !== undefined) {
+     if (refreshTokenBody.apiKeyId === undefined || refreshTokenBody.apiKeyGeneration === undefined ||
+       (bodyDto.clientId !== undefined && bodyDto.clientId !== refreshTokenBody.clientId)) {
+@@ -329,6 +336,7 @@ export const handleRefreshTokenTokenExchange = async (
+     refreshTokenBody.securityVersion ?? 0,
+     true,
+     refreshTokenBody.browserSessionId,
++    refreshTokenBody.expiredAt,
+   )
+ 
+   if (!c.env.PG_CONNECTION_STRING) {
+diff --git a/server/src/services/session.ts b/server/src/services/session.ts
+index 3b0f5142a6ab802caac5e5f05f8c351609f698d8..aeb8a20ab28ac9b53b5461217e7ce5577bd803c7 100644
+--- a/server/src/services/session.ts
++++ b/server/src/services/session.ts
+@@ -9,10 +9,9 @@ import { freshUser } from './accountEpoch'
+ import * as browserSession from './browserSession'
+ import * as kvService from './kv'
+ 
+-const PRIMARY_SSO_KEY = 'naccount-primary-sso'
++export const PRIMARY_SSO_KEY = 'naccount-primary-sso'
+ const BROWSER_SESSION_KEY = 'naccount-browser-session'
+-const REMEMBER_ME_KEY = 'naccount-remember-me'
+-const REMEMBER_ME_SECONDS = 30 * 86400
++export const REMEMBER_ME_SECONDS = 30 * 86400
+ type UserSnapshot = Pick<typeConfig.AuthCodeBody['user'], 'id' | 'authId' | 'securityVersion'>
+ type PrimarySso = { user: UserSnapshot; expiresOn: number; browserSessionId?: string; rememberMe?: boolean }
+ type ClientSso = PrimarySso & Pick<typeConfig.AuthCodeBody, 'appId' | 'appName'> & { request: { clientId: string } }
+@@ -28,9 +27,10 @@ export const setAuthInfoSession = (
+     const primary = session.get(PRIMARY_SSO_KEY) as PrimarySso | null
+     // Account policies and legacy flows must not replace the tracked identity for this user.
+     if (!authInfo.browserSessionId && primary?.browserSessionId && primary.user.id === authInfo.user.id) return
+-    const rememberMe = authInfo.request.rememberMe ?? (primary?.user.id === authInfo.user.id && primary.rememberMe === true)
+-    const expiresOn = timeUtil.getCurrentTimestamp() + (rememberMe ? REMEMBER_ME_SECONDS : sessionExpiresIn)
+-    session.set(REMEMBER_ME_KEY, rememberMe)
++    const standaloneOptIn = !browserSession.enabled(c) && authInfo.request.rememberMe === true &&
++      (!authInfo.request.policy || authInfo.request.policy === 'sign_in_or_sign_up')
++    const rememberMe = authInfo.rememberUntil !== undefined || standaloneOptIn
++    const expiresOn = authInfo.rememberUntil ?? timeUtil.getCurrentTimestamp() + (standaloneOptIn ? REMEMBER_ME_SECONDS : Number(sessionExpiresIn))
+     const { id, authId, securityVersion } = authInfo.user
+     const user = { id, authId, securityVersion }
+     const { clientId } = authInfo.request
+@@ -68,12 +68,12 @@ export const getPrimarySsoSession = async (
+   const session = c.get('session')
+   if (!session) return null
+   const stored = session.get(PRIMARY_SSO_KEY) as PrimarySso | null
+-  if (!stored || timeUtil.getCurrentTimestamp() > stored.expiresOn) return null
++  if (!stored || timeUtil.getCurrentTimestamp() >= stored.expiresOn) return null
+   if ((session.get(BROWSER_SESSION_KEY) ?? undefined) !== stored.browserSessionId) return null
+   try {
+     const user = await freshUser(c, stored.user)
+     await browserSession.requireActive(c, user, stored.browserSessionId)
+-    return { user, browserSessionId: stored.browserSessionId, rememberMe: stored.rememberMe === true }
++    return { user, browserSessionId: stored.browserSessionId, rememberUntil: stored.rememberMe ? stored.expiresOn : undefined }
+   } catch (error) {
+     if (!(error instanceof HTTPException) || error.status !== 401) throw error
+     session.set(PRIMARY_SSO_KEY, null)
+@@ -92,14 +92,16 @@ export const getAuthInfoSession = async (
+     if (!session) return null
+     const key = adapterConfig.getAuthInfoSessionKeyByClientId(clientId)
+     const stored = session.get(key) as ClientSso | null
+-    if (!stored || timeUtil.getCurrentTimestamp() > stored.expiresOn) return null
++    const now = timeUtil.getCurrentTimestamp()
++    if (!stored || now >= stored.expiresOn) return null
+     if ((session.get(BROWSER_SESSION_KEY) ?? undefined) !== stored.browserSessionId) return null
+     const primary = session.get(PRIMARY_SSO_KEY) as PrimarySso | null
+-    if (primary && primary.user.id !== stored.user.id) return null
++    if (primary && (primary.user.id !== stored.user.id || now >= primary.expiresOn || primary.browserSessionId !== stored.browserSessionId)) return null
++    if (stored.rememberMe && !primary?.rememberMe) return null
+     try {
+       const user = await freshUser(c, stored.user)
+       await browserSession.requireActive(c, user, stored.browserSessionId)
+-      return { ...stored, user }
++      return { ...stored, user, rememberUntil: primary?.rememberMe ? primary.expiresOn : undefined }
+     } catch (error) {
+       if (!(error instanceof HTTPException) || error.status !== 401) throw error
+       session.set(key, null)
+@@ -121,11 +123,14 @@ export function markHostedSignIn(c: Context<typeConfig.Context>, authInfo: typeC
+ export async function completeHostedSession(c: Context<typeConfig.Context>, code: string, authInfo: typeConfig.AuthCodeBody) {
+   if (tracksHostedSession(c, authInfo) && !authInfo.browserSessionId) {
+     const current = await getPrimarySsoSession(c)
++    // Only completed interactive logins start a new 30-day window. SSO codes inherit it.
++    const rememberMe = authInfo.request.rememberMe === true
++    if (rememberMe) authInfo.rememberUntil = timeUtil.getCurrentTimestamp() + REMEMBER_ME_SECONDS
+     if (current?.user.id === authInfo.user.id && current.browserSessionId) {
+       authInfo.browserSessionId = current.browserSessionId
+-      await browserSession.extendForAuthorization(c, authInfo.user, current.browserSessionId, authInfo.request.rememberMe ?? current.rememberMe === true)
++      await browserSession.extendForAuthorization(c, authInfo.user, current.browserSessionId, rememberMe)
+     } else {
+-      authInfo.browserSessionId = await browserSession.create(c, authInfo.user, authInfo.request.rememberMe === true)
++      authInfo.browserSessionId = await browserSession.create(c, authInfo.user, rememberMe)
+     }
+     await kvService.storeAuthCode(c.env.KV, code, authInfo, Number(c.env.AUTHORIZATION_CODE_EXPIRES_IN))
+   }
