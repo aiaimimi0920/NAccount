@@ -1,0 +1,352 @@
+From d93c7d194291e0f78ffa1943680c922553f06da3 Mon Sep 17 00:00:00 2001
+From: aiaimimi0920 <153103332+aiaimimi0920@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 07:23:40 +0800
+Subject: [PATCH] fix(account): only suggest missing passkeys and stabilize
+ account shortcuts
+
+NAccount-Patch-Topic: user-portal
+---
+ .../sqlite/0059_naccount_active_passkey.sql   |  1 +
+ .../__tests__/normal/account-latency.test.ts  |  8 +++
+ .../__tests__/normal/account-profile.test.ts  | 16 +++++-
+ server/src/pages/account/Account.test.tsx     | 50 ++++++++++++++++++-
+ server/src/pages/account/Account.tsx          | 15 +++++-
+ server/src/pages/account/AccountShortcuts.tsx | 18 ++++---
+ server/src/pages/account/ProfileActions.tsx   |  2 +-
+ server/src/pages/account/auth.ts              |  1 +
+ server/src/pages/account/workspace.css        | 35 ++++++++++---
+ server/src/services/accountProfile.ts         |  9 +++-
+ 10 files changed, 134 insertions(+), 21 deletions(-)
+ create mode 100644 server/migrations/sqlite/0059_naccount_active_passkey.sql
+
+diff --git a/server/migrations/sqlite/0059_naccount_active_passkey.sql b/server/migrations/sqlite/0059_naccount_active_passkey.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c643814658ee7aebb9d287584157613b8d4c7ca
+--- /dev/null
++++ b/server/migrations/sqlite/0059_naccount_active_passkey.sql
+@@ -0,0 +1 @@
++CREATE INDEX idx_naccount_active_passkey_owner ON user_passkey(userId) WHERE deletedAt IS NULL;
+diff --git a/server/src/__tests__/normal/account-latency.test.ts b/server/src/__tests__/normal/account-latency.test.ts
+index 208efc377487dbf4887ba8f6378e99dec8cefb09..b952cd553f00c3a353829e709a2015d33aaf481a 100644
+--- a/server/src/__tests__/normal/account-latency.test.ts
++++ b/server/src/__tests__/normal/account-latency.test.ts
+@@ -44,6 +44,14 @@ describe('authenticated portal round-trip budget', () => {
+     expect(reads).toHaveBeenCalledTimes(2)
+   })
+ 
++  it('looks up enrollment by active passkey owner without scanning credentials', async () => {
++    const reads = vi.spyOn(env.DB, 'prepare')
++    expect(await (await get()).json()).toMatchObject({ hasPasskey: false })
++    const sql = reads.mock.calls.find(([statement]) => statement.includes('AS hasPasskey'))![0]
++    const plan = db.prepare('EXPLAIN QUERY PLAN ' + sql).all({ 1: userId })
++    expect(plan).toContainEqual(expect.objectContaining({ detail: expect.stringMatching(/SEARCH user_passkey .*idx_naccount_active_passkey_owner/) }))
++  })
++
+   it.each(['social', 'apps'])('combines first-render profile and %s in four D1 statements with one current-user check', async (include) => {
+     const reads = vi.spyOn(env.DB, 'prepare')
+     const keys = vi.spyOn(env.KV, 'get')
+diff --git a/server/src/__tests__/normal/account-profile.test.ts b/server/src/__tests__/normal/account-profile.test.ts
+index 85e1f3539cf80bf3759cce0ed4de938d5d0975b5..078c9fbeea9a9688a4cbaf60f7dbee66971f5f11 100644
+--- a/server/src/__tests__/normal/account-profile.test.ts
++++ b/server/src/__tests__/normal/account-profile.test.ts
+@@ -95,9 +95,23 @@ describe('portal profile and catalogue (D1)', () => {
+     expect(response.status).toBe(200)
+     const body = await response.json()
+     expect(body).toMatchObject({authId:'owner',nickname:'Original',signature:'',phone:null,otpEnabled:false,canEdit:true})
+-    expect(Object.keys(body as object).sort()).toEqual(['authId','email','emailVerified','canVerifyEmail','phoneAvailable','nickname','signature','phone','otpEnabled','canEdit','canUsePolicies'].sort())
++    expect(Object.keys(body as object).sort()).toEqual(['authId','email','emailVerified','canVerifyEmail','phoneAvailable','nickname','signature','phone','otpEnabled','canEdit','canUsePolicies','hasPasskey'].sort())
+     expect(JSON.stringify(body)).not.toContain('private-')
+   })
++  it('reports only the current account’s active passkey, even before a profile card exists', async () => {
++    const profile = async (token = 'owner') => (await get('/account/api/profile?include=social', token)).json()
++    expect(await profile()).toMatchObject({ hasPasskey: false })
++    db.prepare(`INSERT INTO user_passkey(userId,credentialId,publicKey,counter)
++      SELECT id,'private-credential','private-public-key',0 FROM user WHERE authId='owner'`).run()
++    const enrolled = await profile()
++    expect(enrolled).toMatchObject({ hasPasskey: true, nickname: 'Original' })
++    expect(JSON.stringify(enrolled)).not.toContain('private-')
++    expect(await profile('other')).toMatchObject({ hasPasskey: false })
++    await patch({ nickname: 'Owner' })
++    expect(await profile()).toMatchObject({ hasPasskey: true, nickname: 'Owner' })
++    db.prepare('UPDATE user_passkey SET deletedAt=CURRENT_TIMESTAMP').run()
++    expect(await profile()).toMatchObject({ hasPasskey: false })
++  })
+   it('persists nickname/signature independently without rewriting names or other users', async () => {
+     expect((await patch({nickname:'测试昵称'})).status).toBe(200)
+     expect((await patch({signature:'真实保存的签名'})).status).toBe(200)
+diff --git a/server/src/pages/account/Account.test.tsx b/server/src/pages/account/Account.test.tsx
+index fd3ccbcf08ea17f6375b2382691dada068c0600b..5c50cdb7e12a035777e341f4b54eb78a32aedff5 100644
+--- a/server/src/pages/account/Account.test.tsx
++++ b/server/src/pages/account/Account.test.tsx
+@@ -67,10 +67,57 @@ describe('ordinary-user account center', () => {
+     expect(location.search + location.hash).toBe('?locale=zh#profile')
+     expect(localStorage.getItem('naccount.portal.locale')).toBe('zh')
+   })
++  it.each([true, false, undefined])('only suggests enrollment when a passkey is confirmed absent (hasPasskey=%s)', async (hasPasskey) => {
++    vi.mocked(auth.restore).mockResolvedValue('access')
++    vi.mocked(auth.profile).mockResolvedValue({ authId: 'owner', email: 'owner@example.test', emailVerified: true,
++      canUsePolicies: true, hasPasskey })
++    root.render(<Account initialConfig={Promise.resolve({ ...config, policies: ['manage_passkey'] })} />)
++    await waitFor(() => expect(getByRole(container, 'button', { name: '通行密钥' })).toBeTruthy())
++    expect(getByRole(container, 'button', { name: '管理通行密钥' })).toBeTruthy()
++    expect(container.textContent?.includes('设备 PIN')).toBe(hasPasskey === false)
++    fireEvent.click(getByRole(container, 'button', { name: /当前语言/ }))
++    await waitFor(() => expect(getByRole(container, 'button', { name: 'Passkeys' })).toBeTruthy())
++    expect(container.textContent?.includes('device PIN')).toBe(hasPasskey === false)
++    expect(auth.profile).toHaveBeenCalledTimes(1)
++    expect(auth.request).not.toHaveBeenCalled()
++  })
++  it('opens the exact password shortcut on Enter instead of matching the passwordless keyword', async () => {
++    vi.mocked(auth.restore).mockResolvedValue('access')
++    vi.mocked(auth.profile).mockResolvedValue({ authId: 'owner', email: 'owner@example.test', emailVerified: true,
++      canUsePolicies: true, hasPasskey: true })
++    vi.mocked(auth.request).mockResolvedValue({ password: true, passwordRequired: true, otpRequired: false })
++    root.render(<Account initialConfig={Promise.resolve({ ...config, policies: [...config.policies, 'manage_passkey'] })} />)
++    const search = await waitFor(() => getByRole(container, 'searchbox'))
++    fireEvent.input(search, { target: { value: '无密码' } })
++    await waitFor(() => expect(queryByRole(container, 'button', { name: '密码' })).toBeNull())
++    expect(getByRole(container, 'button', { name: '通行密钥' })).toBeTruthy()
++    fireEvent.input(search, { target: { value: '密码' } })
++    await waitFor(() => expect(getByRole(container, 'button', { name: '密码' })).toBeTruthy())
++    expect(queryByRole(container, 'button', { name: '通行密钥' })).toBeNull()
++    fireEvent.keyDown(search, { key: 'Enter' })
++    await waitFor(() => expect(getByRole(container, 'dialog', { name: '修改密码' })).toBeTruthy())
++  })
++  it('updates the enrollment suggestion when returning from passkey management', async () => {
++    const user = { authId: 'owner', email: 'owner@example.test', emailVerified: true, canUsePolicies: true }
++    vi.mocked(auth.restore).mockResolvedValue('access')
++    vi.mocked(auth.profile).mockResolvedValue({ ...user, hasPasskey: false })
++    root.render(<Account initialConfig={Promise.resolve({ ...config, policies: ['manage_passkey'] })} />)
++    fireEvent.click(await waitFor(() => getByRole(container, 'button', { name: /设备 PIN/ })))
++    const close = await waitFor(() => getByRole(container, 'button', { name: '关闭弹窗' }))
++    vi.mocked(auth.request).mockResolvedValue({ ...user, hasPasskey: true })
++    fireEvent.click(close)
++    await waitFor(() => expect(container.querySelector('dialog, .security-tip')).toBeNull())
++    expect(getByRole(container, 'button', { name: '通行密钥' })).toBeTruthy()
++    fireEvent.click(getByRole(container, 'button', { name: '通行密钥' }))
++    const done = await waitFor(() => getByRole(container, 'button', { name: '关闭弹窗' }))
++    vi.mocked(auth.request).mockResolvedValue({ ...user, hasPasskey: false })
++    fireEvent.click(done)
++    await waitFor(() => expect(getByRole(container, 'button', { name: /设备 PIN/ })).toBeTruthy())
++  })
+   it('searches locally, explains unavailable SMS and confirms a legacy address only after server proof', async () => {
+     vi.mocked(auth.restore).mockResolvedValue('access')
+     vi.mocked(auth.profile).mockResolvedValue({ authId: 'owner', email: 'owner@example.test', emailVerified: false,
+-      canVerifyEmail: true, phoneAvailable: false, canUsePolicies: true, social: { canManage: false, providers: [] } })
++      canVerifyEmail: true, phoneAvailable: false, canUsePolicies: true, hasPasskey: true, social: { canManage: false, providers: [] } })
+     root.render(<Account initialConfig={Promise.resolve({ ...config, policies: ['manage_passkey'] })} />)
+     await waitFor(() => expect(container.textContent).toContain('短信服务尚未配置'))
+     expect((getByRole(container, 'button', { name: '绑定' }) as HTMLButtonElement).disabled).toBe(true)
+@@ -96,6 +143,7 @@ describe('ordinary-user account center', () => {
+       method: 'POST', body: JSON.stringify({ action: 'confirm', challenge, code: '123456' }),
+     }))
+     expect(container.textContent).not.toContain('未验证')
++    expect(container.querySelector('.security-tip')).toBeNull()
+     expect(vi.mocked(SocialAccounts).mock.calls.at(-1)?.[0].initialStatus).toBeUndefined()
+   })
+   it('consumes the parallel config read once and retries a failed read on demand', async () => {
+diff --git a/server/src/pages/account/Account.tsx b/server/src/pages/account/Account.tsx
+index d41f2116c2aecf6c900a940b253b8623acce5b10..eea493ca627c83613aa80cae249bf9ba79abf77d 100644
+--- a/server/src/pages/account/Account.tsx
++++ b/server/src/pages/account/Account.tsx
+@@ -153,6 +153,19 @@ export default function Account({ initialConfig }: { initialConfig?: Promise<aut
+   }
+ 
+   const canManagePasskey = Boolean(config?.policies.includes('manage_passkey') && user?.canUsePolicies)
++  const closeAuthDialog = () => {
++    setAuthDialog(null)
++    if (authDialog !== 'manage_passkey' || !user || !accessToken) return
++    // Management can return without a login callback. Never infer enrollment from closing the dialog.
++    setUser(current => current && { ...current, hasPasskey: undefined })
++    void run(async () => {
++      const fresh = await auth.request<auth.Profile>('/account/api/profile', {
++        headers: { Authorization: 'Bearer ' + accessToken },
++      })
++      setUser(current => current && current.authId === user.authId && fresh.authId === user.authId
++        ? { ...current, hasPasskey: fresh.hasPasskey } : current)
++    })
++  }
+   const canManageRecoveryCode = Boolean(config?.policies.includes('manage_recovery_code') && user?.canUsePolicies)
+   const signedOut = (message: string) => {
+     setSessionsOpen(null); setUser(null); setAccessToken(null)
+@@ -257,7 +270,7 @@ export default function Account({ initialConfig }: { initialConfig?: Promise<aut
+     {notices}
+     {authDialog && config && <AuthDialog config={config} signup={authDialog === 'signup'}
+       policy={authDialog === 'login' || authDialog === 'signup' ? undefined : authDialog} locale={locale}
+-      onClose={() => setAuthDialog(null)} onLocaleChange={changeLocale}
++      onClose={closeAuthDialog} onLocaleChange={changeLocale}
+       onAuthenticated={(token, nextUser) => { setAccessToken(token); setUser(forSection(nextUser)); setAuthDialog(null); setError(''); setLinkError(null) }} />}
+     {sessionsOpen === 'keys' && accessToken && <ApiKeysDialog accessToken={accessToken} locale={locale} onClose={() => setSessionsOpen(null)} />}
+     {sessionsOpen === 'activity' && accessToken && <ActivityDialog accessToken={accessToken} locale={locale}
+diff --git a/server/src/pages/account/AccountShortcuts.tsx b/server/src/pages/account/AccountShortcuts.tsx
+index c8552ab97748075ef3c3f3ac4f451b1c7b63d928..f50e647076eb76857751a20482cf0e416ad85ee2 100644
+--- a/server/src/pages/account/AccountShortcuts.tsx
++++ b/server/src/pages/account/AccountShortcuts.tsx
+@@ -4,9 +4,9 @@ import { PortalLocale, portalText } from './i18n'
+ 
+ interface Shortcut { icon: string; label: string; keywords: string; open: () => void; searchOnly?: boolean }
+ 
+-export default function AccountShortcuts({ locale, busy, password, devices, activity, keys, passkey, verify }: {
++export default function AccountShortcuts({ locale, busy, password, devices, activity, keys, passkey, hasPasskey, verify }: {
+   locale: PortalLocale; busy: boolean; password: () => void; devices: () => void; activity: () => void
+-  keys: () => void; passkey?: () => void; verify?: () => void
++  keys: () => void; passkey?: () => void; hasPasskey?: boolean; verify?: () => void
+ }) {
+   const [query, setQuery] = useState('')
+   const zh = locale === 'zh'
+@@ -17,7 +17,7 @@ export default function AccountShortcuts({ locale, busy, password, devices, acti
+     target?.focus(); target?.scrollIntoView?.({ block: 'center' })
+   }
+   const actions: Shortcut[] = [
+-    ...passkey ? [{ icon: 'key', label: zh ? '通行密钥' : 'Passkeys', keywords: 'passkey 无密码 指纹 面容 pin', open: passkey }] : [],
++    ...passkey ? [{ icon: 'key', label: zh ? '通行密钥' : 'Passkeys', keywords: 'passkey fingerprint face pin 无密码 指纹 面容 设备 PIN', open: passkey }] : [],
+     { icon: 'password', label: zh ? '密码' : 'Password', keywords: t.changePassword, open: password },
+     { icon: 'devices', label: zh ? '设备' : 'Devices', keywords: '浏览器 会话 sessions browser', open: devices },
+     { icon: 'activity', label: zh ? '近期活动' : 'Recent activity', keywords: '登录记录 历史 安全 login history', open: activity },
+@@ -29,7 +29,11 @@ export default function AccountShortcuts({ locale, busy, password, devices, acti
+     { icon: 'shield', label: t.protection, keywords: 'otp mfa 验证器 两步验证 authenticator recovery 恢复码', open: focus('protection-title'), searchOnly: true },
+   ]
+   const needle = query.trim().toLowerCase()
+-  const results = actions.filter(item => needle ? (item.label + ' ' + item.keywords).toLowerCase().includes(needle) : !item.searchOnly)
++  // An exact shortcut name must win over keywords such as 密码 in 无密码, including on Enter.
++  const exact = needle && actions.find(item => item.label.toLowerCase() === needle)
++  const results = exact ? [exact] : actions.filter(item => needle
++    ? (item.label + ' ' + item.keywords).toLowerCase().includes(needle)
++    : !item.searchOnly)
+   return <div class='account-tools'>
+     <div class='account-search'><Icon name='search' />
+       <input type='search' aria-label={label} placeholder={label} value={query} maxLength={80} autoComplete='off'
+@@ -39,13 +43,13 @@ export default function AccountShortcuts({ locale, busy, password, devices, acti
+           if (event.key === 'Enter' && needle && !busy) results[0]?.open()
+         }} />
+     </div>
+-    <div class='quick-links'>{results.map(item => <button class='btn' type='button' key={item.label} disabled={busy} onClick={item.open}>
++    <div class={needle ? 'quick-links filtered' : 'quick-links'}>{results.map(item => <button class='btn' type='button' key={item.label} disabled={busy} onClick={item.open}>
+       <Icon name={item.icon} />{item.label}</button>)}
+       {!results.length && <span role='status' class='muted'>{zh ? '没有匹配的设置，试试“设备”或“邮箱”。' : 'No matching settings. Try “devices” or “email”.'}</span>}
+     </div>
+-    {(verify || passkey) && !needle && <button type='button' class='security-tip' disabled={busy} onClick={verify ?? passkey}>
++    {(verify || (passkey && hasPasskey === false)) && !needle && <button type='button' class='security-tip' disabled={busy} onClick={verify ?? passkey}>
+       <Icon name={verify ? 'mail' : 'key'} />
+-      {verify ? (zh ? '验证邮箱' : 'Verify email') : (zh ? '用指纹、面容或设备 PIN 登录，无需每次收取验证码。' : 'Use your fingerprint, face or device PIN instead of entering a code each time.')}
++      {verify ? (zh ? '验证邮箱' : 'Verify email') : (zh ? '设置通行密钥，用指纹、面容或设备 PIN 登录。' : 'Set up a passkey to sign in with your fingerprint, face or device PIN.')}
+       <Icon name='arrow' />
+     </button>}
+   </div>
+diff --git a/server/src/pages/account/ProfileActions.tsx b/server/src/pages/account/ProfileActions.tsx
+index a832c7f17cab2843972e2dc8cbf6989873104956..ac0b49d2fc64927d648b8fb706785a1241648653 100644
+--- a/server/src/pages/account/ProfileActions.tsx
++++ b/server/src/pages/account/ProfileActions.tsx
+@@ -53,7 +53,7 @@ export default function ProfileActions({
+   )
+   return <>
+     <AccountShortcuts locale={locale} busy={busy} password={() => openSecurity('password')} devices={openSessions}
+-      activity={openActivity} keys={openKeys} passkey={openPasskey} verify={verify} />
++      activity={openActivity} keys={openKeys} passkey={openPasskey} hasPasskey={user.hasPasskey} verify={verify} />
+     {verifying && verify && user.email && <VerifyEmailDialog locale={locale} email={user.email} accessToken={accessToken}
+       onClose={() => setVerifying(false)} onVerified={() => { setVerifying(false); onVerified() }} />}
+     <div class='settings-columns'>
+diff --git a/server/src/pages/account/auth.ts b/server/src/pages/account/auth.ts
+index 3f635f37acb1d710e34d5682100b998275f611a9..6a058f77c45d3cb9205ad06d12f62b7764d13aca 100644
+--- a/server/src/pages/account/auth.ts
++++ b/server/src/pages/account/auth.ts
+@@ -39,6 +39,7 @@ export interface Profile {
+   phone?: string | null;
+   avatar?: string;
+   otpEnabled?: boolean;
++  hasPasskey?: boolean;
+   canEdit?: boolean;
+   canUsePolicies?: boolean;
+   social?: SocialStatus;
+diff --git a/server/src/pages/account/workspace.css b/server/src/pages/account/workspace.css
+index 19833b19dee7d947c9c8bd0b1431dcce222bdd44..091b16f7c429347e52600f9e361ce7aa5cd8d52f 100644
+--- a/server/src/pages/account/workspace.css
++++ b/server/src/pages/account/workspace.css
+@@ -67,18 +67,36 @@
+ .naccount .nickname { order: -1; }
+ .naccount .card-details { display: flex; flex-direction: column; }
+ .naccount .account-tools { display: flex; flex-wrap: wrap; gap: 12px 16px; align-items: center; margin-top: 20px; }
+-.naccount .account-search { position: relative; flex: 1 1 230px; min-width: 0; }
++.naccount .account-search { position: relative; flex: 3 1 230px; min-width: 0; }
+ .naccount .account-search svg { position: absolute; left: 14px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
+-.naccount .account-search input { width: 100%; padding: 10px 12px 10px 42px; border-radius: 22px; background: var(--control); }
+-.naccount .quick-links { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+-.naccount .quick-links .btn { min-height: 36px; padding: 6px 12px; border-radius: 18px; gap: 6px; }
++.naccount .account-search input, .naccount .quick-links .btn { min-height: 42px; border-radius: 24px; }
++.naccount .account-search input { width: 100%; padding: 8px 12px 8px 42px; border: 1px solid var(--control-line); background: var(--control); }
++.naccount .account-search input::placeholder { color: var(--muted); opacity: 1; }
++/* Reserve the same space while filtering, even with one or zero matches. */
++.naccount .quick-links { display: flex; flex: 1 1 480px; min-width: 0; flex-wrap: wrap; gap: 8px; align-items: center; container-type: inline-size; }
++.naccount .quick-links:lang(en) { flex-basis: 580px; }
++.naccount .quick-links .btn { padding: 6px 12px; gap: 6px; }
++.naccount .quick-links:not(.filtered) .btn { flex: 1 0 auto; }
++.naccount .quick-links:has(> :nth-child(5)) { --compact-basis: 26%; }
++@container (width < 580px) {
++  .naccount .quick-links:lang(en):not(.filtered) .btn { flex-basis: var(--compact-basis, 40%); }
++}
++@container (width < 480px) {
++  .naccount .quick-links:not(.filtered) .btn { flex-basis: var(--compact-basis, 40%); }
++}
++@container (width < 370px) {
++  .naccount .quick-links .btn { padding-inline: 5px; gap: 4px; }
++}
+ .naccount .quick-links svg, .naccount .security-tip svg { width: 16px; height: 16px; flex-shrink: 0; }
+-.naccount .security-tip { display: flex; align-items: center; text-align: left; gap: 10px; width: 100%; padding: 12px 16px; border-radius: 9px; color: var(--yellow); background: var(--yellow-soft); }
+-.naccount .security-tip:hover { background: var(--hover); }
++.naccount .security-tip {
++  display: flex; align-items: center; text-align: left; text-wrap: balance; gap: 10px;
++  width: 100%; padding: 12px 16px; border-radius: 9px; color: var(--yellow); background: var(--yellow-soft);
++}
++.naccount .security-tip:hover:not(:disabled) { background: var(--hover); }
++.naccount .security-tip:disabled { color: var(--muted); background: var(--surface); }
+ .naccount .security-tip svg:last-child { margin-left: auto; }
+ @media (max-width: 400px) {
+   .naccount .lang-toggle svg { display: none; }
+-  .naccount .quick-links .btn { font-size: 13px; padding-inline: 10px; }
+ }
+ .naccount :is(.inline-editor, .card-id-row) { display: flex; align-items: center; gap: 6px; min-width: 0; }
+ .naccount .inline-editor span { color: var(--muted); }
+@@ -219,7 +237,8 @@
+   .naccount .directory-toolbar { flex-direction: column; align-items: stretch; gap: 8px; padding-block: 10px; }
+   .naccount .directory-pages span { margin-right: auto; }
+   .naccount .directory-search { max-width: none; flex: none; }
+-  .naccount .directory-search input { font-size: 16px; }
++  .naccount .directory-search input, .naccount .account-search input { font-size: 16px; }
++  .naccount .account-search input, .naccount .quick-links .btn { min-height: 44px; }
+   .naccount .app-actions .btn { scroll-margin-top: 112px; }
+   .naccount .identity-card .identity-strip { align-items: flex-start; gap: 14px; padding: 14px; }
+   .naccount .card-avatar { width: 48px; height: 48px; margin-top: 5px; }
+diff --git a/server/src/services/accountProfile.ts b/server/src/services/accountProfile.ts
+index 2293888bcc045233299dc14e50ad4521a08b9818..9b11e34ab145520154d90a35c4375a43ee29ae1c 100644
+--- a/server/src/services/accountProfile.ts
++++ b/server/src/services/accountProfile.ts
+@@ -11,7 +11,7 @@ import { actor, actorWithApp, readStatus } from './accountSocial'
+ import { emailReady, smsReady } from './accountSecurity'
+ import * as appDirectoryModel from 'models/appDirectory'
+ 
+-interface Card { nickname: string; signature: string; phone: string | null; avatar?: string }
++interface Card { nickname: string | null; signature: string | null; phone: string | null; avatar?: string | null; hasPasskey?: 0 | 1 }
+ const denied = () => new errorConfig.Forbidden('NACCOUNT_PROFILE_REQUEST_DENIED')
+ 
+ const isValidAvatar = (value: string): boolean => {
+@@ -31,7 +31,11 @@ const isValidAvatar = (value: string): boolean => {
+ 
+ const readCard = async (db: D1Database, userId: number): Promise<Card | null> => {
+   try {
+-    return await db.prepare('SELECT nickname, signature, phone, avatar FROM naccount_profile WHERE userId=$1').bind(userId).first<Card>()
++    // The optional profile row may not exist yet. Check enrollment in the same round trip.
++    return await db.prepare(`SELECT p.nickname, p.signature, p.phone, p.avatar,
++      EXISTS(SELECT 1 FROM user_passkey WHERE userId=owner.id AND deletedAt IS NULL) AS hasPasskey
++      FROM (SELECT $1 AS id) owner LEFT JOIN naccount_profile p ON p.userId=owner.id`)
++      .bind(userId).first<Card>()
+   } catch {
+     return await db.prepare('SELECT nickname, signature, phone FROM naccount_profile WHERE userId=$1').bind(userId).first<Card>()
+   }
+@@ -53,6 +57,7 @@ const buildProfileDto = (
+   phone: card?.phone ?? null,
+   ...(card?.avatar ? { avatar: card.avatar } : {}),
+   otpEnabled: user.otpVerified,
++  ...(card?.hasPasskey === 0 || card?.hasPasskey === 1 ? { hasPasskey: card.hasPasskey === 1 } : {}),
+   canUsePolicies: !!(user.email && !user.socialAccountId),
+   canEdit: !(c.env.BLOCKED_POLICIES ?? []).includes('update_info'),
+   ...(social ? { social } : {}),

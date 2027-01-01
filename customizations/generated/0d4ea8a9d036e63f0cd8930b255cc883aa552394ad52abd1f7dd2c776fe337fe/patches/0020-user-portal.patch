@@ -1,0 +1,2214 @@
+From dc5e4d144788285f957d6bc2034f13569d9809c6 Mon Sep 17 00:00:00 2001
+From: aiaimimi0920 <153103332+aiaimimi0920@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 06:46:49 +0800
+Subject: [PATCH] feat(account): manage browser sessions and recovery codes
+
+NAccount-Patch-Topic: user-portal
+---
+ .../sqlite/0054_naccount_browser_session.sql  |  14 ++
+ .../normal/account-browser-sessions.test.ts   | 210 ++++++++++++++++++
+ .../__tests__/normal/account-profile.test.ts  |  19 ++
+ .../__tests__/normal/account-sessions.test.ts | 109 +++++++++
+ .../normal/naccount-optimizations.test.ts     |   2 +-
+ server/src/configs/type.ts                    |   4 +
+ server/src/handlers/identity/main.ts          |  17 +-
+ server/src/handlers/identity/passkey.ts       |   6 +-
+ server/src/handlers/identity/social.ts        |   3 +-
+ server/src/handlers/oauth.tsx                 |  30 ++-
+ server/src/handlers/user.ts                   |  11 +-
+ server/src/pages/account/Account.test.tsx     |  16 ++
+ server/src/pages/account/Account.tsx          |  30 ++-
+ server/src/pages/account/AuthDialog.test.tsx  |  25 ++-
+ server/src/pages/account/AuthDialog.tsx       |  11 +-
+ .../account/BrowserSessionsDialog.test.tsx    |  98 ++++++++
+ .../pages/account/BrowserSessionsDialog.tsx   | 129 +++++++++++
+ .../src/pages/account/SessionsDialog.test.tsx |  89 ++++++++
+ server/src/pages/account/SessionsDialog.tsx   |  70 +++---
+ server/src/pages/account/i18n.ts              |  88 ++++++--
+ server/src/pages/account/portal.css           |   9 +
+ .../src/pages/blocks/ManageRecoveryCode.tsx   |  15 +-
+ server/src/pages/tools/authRuntime.ts         |   1 +
+ server/src/pages/tools/locale.ts              |   5 +
+ server/src/pages/views/ManageRecoveryCode.tsx |   3 +
+ server/src/routes/account.tsx                 |  21 +-
+ server/src/services/accountEpoch.ts           |  11 +
+ server/src/services/accountProfile.ts         |  10 +-
+ server/src/services/browserSession.ts         | 138 ++++++++++++
+ server/src/services/identity.ts               |  19 +-
+ server/src/services/jwt.ts                    |   4 +
+ server/src/services/oauth.ts                  |   8 +
+ server/src/services/session.ts                |  93 +++++---
+ server/src/tests/mock.ts                      |   3 +-
+ 34 files changed, 1187 insertions(+), 134 deletions(-)
+ create mode 100644 server/migrations/sqlite/0054_naccount_browser_session.sql
+ create mode 100644 server/src/__tests__/normal/account-browser-sessions.test.ts
+ create mode 100644 server/src/__tests__/normal/account-sessions.test.ts
+ create mode 100644 server/src/pages/account/BrowserSessionsDialog.test.tsx
+ create mode 100644 server/src/pages/account/BrowserSessionsDialog.tsx
+ create mode 100644 server/src/pages/account/SessionsDialog.test.tsx
+ create mode 100644 server/src/services/browserSession.ts
+
+diff --git a/server/migrations/sqlite/0054_naccount_browser_session.sql b/server/migrations/sqlite/0054_naccount_browser_session.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed7b26184a80c575e82476f8434d54282784ba4a
+--- /dev/null
++++ b/server/migrations/sqlite/0054_naccount_browser_session.sql
+@@ -0,0 +1,14 @@
++CREATE TABLE naccount_browser_session (
++  id TEXT PRIMARY KEY,
++  userId INTEGER NOT NULL REFERENCES user(id) ON DELETE CASCADE,
++  securityVersion INTEGER NOT NULL,
++  browser TEXT NOT NULL,
++  platform TEXT NOT NULL,
++  createdAt INTEGER NOT NULL,
++  expiresAt INTEGER NOT NULL,
++  revokedAt INTEGER
++);
++
++CREATE INDEX idx_browser_session_owner
++  ON naccount_browser_session(userId, securityVersion, createdAt DESC, id DESC) WHERE revokedAt IS NULL;
++CREATE INDEX idx_browser_session_expiry ON naccount_browser_session(expiresAt);
+diff --git a/server/src/__tests__/normal/account-browser-sessions.test.ts b/server/src/__tests__/normal/account-browser-sessions.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2d3378c91b067a650a2c22155dcb45cb6a82fef
+--- /dev/null
++++ b/server/src/__tests__/normal/account-browser-sessions.test.ts
+@@ -0,0 +1,210 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import type { Database } from 'better-sqlite3'
++import { genCodeChallenge } from '@melody-auth/shared'
++import app from 'index'
++import { messageConfig, routeConfig, typeConfig } from 'configs'
++import { migrate, mock, mockedKV } from 'tests/mock'
++import { cryptoUtil, timeUtil } from 'utils'
++
++// Run actual Hono session middleware with independent encrypted cookie jars.
++vi.unmock('middlewares')
++const client = 'naccount-user-portal'
++const appClient = 'linked-app'
++const base = 'http://localhost:8787'
++const callback = (id: string) => id === client ? `${base}/account` : 'https://linked.example.test/callback'
++const browserPath = '/account/api/browser-sessions'
++const scope = 'openid profile offline_access'
++const verifier = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'
++const signInTime = timeUtil.getCurrentTimestamp()
++type Tokens = { access_token: string; refresh_token: string }
++type BrowserJar = { cookie?: string; agent?: string }
++type List = {
++  currentKnown: boolean;
++  sessions: { id: string; current: boolean; createdAt: number; browser: string; platform: string }[];
++  nextCursor: string | null;
++}
++let db: Database
++let bindings: typeConfig.Bindings
++
++beforeEach(async () => {
++  db = await migrate()
++  bindings = {
++    ...process.env, ...mock(db), AUTH_SERVER_URL: base, SERVER_SESSION_EXPIRES_IN: 1800,
++    ENFORCE_ONE_MFA_ENROLLMENT: [], NACCOUNT_PORTAL_CLIENT_ID: client, PG_CONNECTION_STRING: '',
++  } as unknown as typeConfig.Bindings
++  const password = await cryptoUtil.hashPassword('LocalPassword1!')
++  db.prepare(`INSERT INTO "user"(authId, email, password, emailVerified, otpSecret) VALUES
++    ('owner', 'owner@example.test', ?, 1, ''), ('another', 'another@example.test', ?, 1, '')`).run(password, password)
++  db.prepare('UPDATE app SET redirectUris = ?, useSystemMfaConfig = 0 WHERE clientId = ?').run(callback(client), client)
++  db.prepare(`INSERT INTO app (name, type, clientId, secret, redirectUris, useSystemMfaConfig)
++    VALUES ('Linked App', 'spa', ?, '', ?, 0)`).run(appClient, callback(appClient))
++  for (const id of [client, appClient]) {
++    db.prepare('INSERT OR IGNORE INTO app_scope(appId, scopeId) SELECT a.id, s.id FROM app a, scope s WHERE a.clientId=? AND s.type=?')
++      .run(id, 'spa')
++    db.prepare('INSERT INTO user_app_consent(userId, appId, scopes) SELECT u.id, a.id, ? FROM "user" u, app a WHERE a.clientId=?')
++      .run(JSON.stringify(scope.split(' ')), id)
++  }
++})
++afterEach(() => {
++  mockedKV.empty()
++  db.close()
++  vi.restoreAllMocks()
++})
++
++async function request(path: string, options: RequestInit = {}, jar?: BrowserJar, env = bindings) {
++  const headers = new Headers(options.headers)
++  if (jar?.cookie) headers.set('Cookie', jar.cookie)
++  if (jar?.agent) headers.set('User-Agent', jar.agent)
++  const response = await app.request(`${base}${path}`, { ...options, headers }, env)
++  const cookie = response.headers.getSetCookie().at(-1)?.split(';')[0]
++  if (jar && cookie !== undefined) jar.cookie = cookie
++  return response
++}
++
++async function signIn(jar: BrowserJar, name = 'owner', env = bindings) {
++  const response = await request(routeConfig.IdentityRoute.AuthorizePassword, {
++    method: 'POST', body: JSON.stringify({
++      clientId: client, redirectUri: callback(client), responseType: 'code', state: 'state',
++      scope, locale: 'en', codeChallenge: await genCodeChallenge(verifier), codeChallengeMethod: 'S256',
++      email: `${name}@example.test`, password: 'LocalPassword1!',
++    }),
++  }, jar, env)
++  expect(response.status).toBe(200)
++  return await response.json() as { code: string; nextPage?: string }
++}
++
++function token(body: Record<string, string>, env = bindings) {
++  return request(routeConfig.OauthRoute.Token, {
++    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
++    body: new URLSearchParams(body),
++  }, undefined, env)
++}
++
++const exchange = (code: string, id = client, env = bindings) => token({
++  grant_type: 'authorization_code', client_id: id, redirect_uri: callback(id), code, code_verifier: verifier,
++}, env)
++const refresh = (item: Tokens, id = client) => token({ grant_type: 'refresh_token', client_id: id, refresh_token: item.refresh_token })
++const bearer = (item: Tokens, path = browserPath, method = 'GET') => request(path, {
++  method, headers: { Authorization: `Bearer ${item.access_token}` },
++})
++const jsonTokens = async (response: Response) => {
++  expect(response.status).toBe(200)
++  return await response.json() as Tokens
++}
++const list = async (item: Tokens, cursor?: string) => {
++  const response = await bearer(item, cursor ? `${browserPath}?cursor=${encodeURIComponent(cursor)}` : browserPath)
++  expect(response.status).toBe(200)
++  return await response.json() as List
++}
++const silent = async (jar: BrowserJar, id = client) => {
++  const response = await request(`${routeConfig.OauthRoute.Authorize}?${new URLSearchParams({
++    client_id: id, redirect_uri: callback(id), response_type: 'code', state: 'state', scope,
++    code_challenge: await genCodeChallenge(verifier), code_challenge_method: 'S256', prompt: 'none',
++  })}`, {}, jar)
++  expect(response.status).toBe(302)
++  return new URL(response.headers.get('location')!).searchParams
++}
++const ownerTokens = async (jar: BrowserJar) => jsonTokens(await exchange((await signIn(jar)).code))
++const userInfo = (item: Tokens) => bearer(item, routeConfig.OauthRoute.Userinfo)
++
++describe.skipIf(process.env.TEST_MODE === 'node')('D1 browser sessions', () => {
++  it('ties cross-app grants to one browser and revokes only the chosen browser', async () => {
++    const a: BrowserJar = { agent: 'Windows Chrome/134.0.0.0 RawFixture/123' }
++    const b: BrowserJar = { agent: 'Android Firefox/134.0' }
++    const tokenA = await ownerTokens(a)
++    const tokenB = await ownerTokens(b)
++    const foreign = await jsonTokens(await exchange((await signIn({}, 'another')).code))
++    const linked = await jsonTokens(await exchange((await silent(b, appClient)).get('code')!, appClient))
++    const pending = (await silent(b, appClient)).get('code')!
++    const page = await list(tokenA)
++    expect(page.sessions).toHaveLength(2)
++    const current = page.sessions.find((entry) => entry.current)!
++    const remote = page.sessions.find((entry) => !entry.current)!
++    expect(current).toEqual({ id: current.id, current: true, browser: 'Chrome', platform: 'Windows', createdAt: expect.any(Number) })
++    expect(current.createdAt).toBeGreaterThanOrEqual(signInTime)
++    expect(current.createdAt).toBeLessThanOrEqual(timeUtil.getCurrentTimestamp())
++    expect(remote).toMatchObject({ browser: 'Firefox', platform: 'Android' })
++    expect((await list(tokenB)).sessions.find((entry) => entry.current)?.id).toBe(remote.id)
++    expect((await bearer(linked)).status).toBe(403)
++    expect((await bearer(foreign, `${browserPath}/${remote.id}`, 'DELETE')).status).toBe(404)
++    const renewals = async () => (await (await bearer(tokenA, '/account/api/sessions')).json() as {
++      sessions: { clientId: string }[];
++    }).sessions
++    expect((await renewals()).map((entry) => entry.clientId).sort()).toEqual([appClient, client, client])
++
++    expect((await bearer(tokenA, `${browserPath}/${remote.id}`, 'DELETE')).status).toBe(200)
++    expect((await list(tokenA)).sessions.map((entry) => entry.id)).toEqual([current.id])
++    expect((await renewals()).map((entry) => entry.clientId)).toEqual([client])
++    expect((await silent(b, appClient)).get('error')).toBe('login_required')
++    expect((await exchange(pending, appClient)).status).toBe(401)
++    expect((await refresh(tokenB)).status).toBe(401)
++    expect((await refresh(linked, appClient)).status).toBe(401)
++    expect((await userInfo(linked)).status).toBe(401)
++    expect((await userInfo(tokenB)).status).toBe(401)
++    expect((await userInfo(foreign)).status).toBe(200)
++    expect((await refresh(tokenA)).status).toBe(200)
++    expect((await silent(a)).get('code')).toBeTruthy()
++  })
++
++  it('keeps legacy credentials untracked and page ordering stable at equal login times', async () => {
++    const legacyEnv = { ...bindings, NACCOUNT_PORTAL_CLIENT_ID: undefined }
++    const legacy = await jsonTokens(await exchange((await signIn({}, 'owner', legacyEnv)).code, client, legacyEnv))
++    expect(await list(legacy)).toEqual({ sessions: [], currentKnown: false, nextCursor: null })
++    expect((await bearer(legacy, browserPath, 'DELETE')).status).toBe(409)
++    const current = await ownerTokens({})
++    const time = timeUtil.getCurrentTimestamp()
++    const insert = db.prepare(`INSERT INTO naccount_browser_session (id,userId,securityVersion,browser,platform,createdAt,expiresAt)
++      SELECT ?,id,0,'','',?,? FROM "user" WHERE authId='owner'`)
++    for (let i = 0; i < 21; i++) insert.run(crypto.randomUUID(), time, time + 3600)
++    const first = await list(current)
++    const second = await list(current, first.nextCursor!)
++    expect(first.sessions).toHaveLength(20)
++    expect(second.sessions).toHaveLength(2)
++    expect(second.nextCursor).toBeNull()
++    expect(new Set([...first.sessions, ...second.sessions].map((entry) => entry.id)).size).toBe(22)
++    expect((await bearer(current, `${browserPath}?cursor=bad`)).status).toBe(400)
++    expect(await (await bearer(current, browserPath, 'DELETE')).json()).toEqual({ success: true, revoked: 21 })
++    expect((await list(current)).sessions).toMatchObject([{ current: true }])
++    expect((await refresh(legacy)).status).toBe(200)
++    expect((await bearer(current, '/account/api/sessions', 'DELETE')).status).toBe(200)
++    expect((await userInfo(legacy)).status).toBe(401)
++    expect((await userInfo(current)).status).toBe(401)
++  })
++
++  it('does not exchange a hosted code while consent is unfinished', async () => {
++    db.prepare('DELETE FROM user_app_consent').run()
++    const jar: BrowserJar = {}
++    const initial = await signIn(jar)
++    expect(initial.nextPage).toBe(routeConfig.View.Consent)
++    const premature = await exchange(initial.code)
++    expect(premature.status).toBe(400)
++    expect(await premature.text()).toBe(messageConfig.RequestError.WrongAuthCode)
++    expect((await silent(jar)).get('error')).toBe('login_required')
++    const consent = await request(routeConfig.IdentityRoute.AppConsent, {
++      method: 'POST', body: JSON.stringify({ code: initial.code, locale: 'en' }),
++    }, jar)
++    expect(consent.status).toBe(200)
++    const current = await jsonTokens(await exchange((await consent.json() as { code: string }).code))
++    expect((await list(current)).sessions).toMatchObject([{ current: true }])
++  })
++
++  it('clears encrypted SSO at all clients and only authenticated portal logout revokes the browser', async () => {
++    const jar: BrowserJar = {}
++    const current = await ownerTokens(jar)
++    await silent(jar, appClient)
++    const response = await request(`${routeConfig.OauthRoute.Logout}?${new URLSearchParams({
++      client_id: appClient, post_logout_redirect_uri: callback(appClient),
++    })}`, {}, jar)
++    expect(response.status).toBe(302)
++    expect((await silent(jar)).get('error')).toBe('login_required')
++    expect((await silent(jar, appClient)).get('error')).toBe('login_required')
++    expect((await userInfo(current)).status).toBe(200)
++    const loggedOut = await request(routeConfig.IdentityRoute.Logout, {
++      method: 'POST',
++      headers: { Authorization: `Bearer ${current.access_token}`, 'Content-Type': 'application/x-www-form-urlencoded' },
++      body: new URLSearchParams({ refresh_token: current.refresh_token }),
++    })
++    expect(loggedOut.status).toBe(200)
++    expect((await userInfo(current)).status).toBe(401)
++  })
++})
+diff --git a/server/src/__tests__/normal/account-profile.test.ts b/server/src/__tests__/normal/account-profile.test.ts
+index ea6c84d3fc864ee916c5c5827d9bb2fa2df51e7e..2c7ad254f2d764f4f415f696ccbeb6f0471300bc 100644
+--- a/server/src/__tests__/normal/account-profile.test.ts
++++ b/server/src/__tests__/normal/account-profile.test.ts
+@@ -26,6 +26,25 @@ const patch = (body: unknown, token='owner') => account.request('/account/api/pr
+ },env)
+ 
+ describe('portal profile and catalogue (D1)', () => {
++  it('advertises recovery code management only when enabled, allowed and not passwordless', async () => {
++    const policy = 'manage_recovery_code'
++    const readPolicies = async () => {
++      const response = await account.request('/account/config', {}, env)
++      expect(response.status).toBe(200)
++      return (await response.json() as { policies: string[] }).policies
++    }
++    env.BLOCKED_POLICIES = []
++    env.ENABLE_PASSWORDLESS_SIGN_IN = false
++    env.ENABLE_RECOVERY_CODE = false
++    expect(await readPolicies()).not.toContain(policy)
++    env.ENABLE_RECOVERY_CODE = true
++    expect(await readPolicies()).toContain(policy)
++    env.ENABLE_PASSWORDLESS_SIGN_IN = true
++    expect(await readPolicies()).not.toContain(policy)
++    env.ENABLE_PASSWORDLESS_SIGN_IN = false
++    env.BLOCKED_POLICIES = [policy]
++    expect(await readPolicies()).not.toContain(policy)
++  })
+   it('exposes an explicit safe DTO, not secrets or unverified phone numbers', async () => {
+     db.prepare('UPDATE user SET smsPhoneNumber=?,smsPhoneNumberVerified=0').run('+12025550147')
+     const response = await get()
+diff --git a/server/src/__tests__/normal/account-sessions.test.ts b/server/src/__tests__/normal/account-sessions.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..75cc1e630800b2b2f19572a64672bbd69fe8e337
+--- /dev/null
++++ b/server/src/__tests__/normal/account-sessions.test.ts
+@@ -0,0 +1,109 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import type { Database } from 'better-sqlite3'
++import { Context } from 'hono'
++import { ClientType } from '@melody-auth/shared'
++import { typeConfig } from 'configs'
++import { userModel } from 'models'
++import account from 'routes/account'
++import { jwtService, kvService, oauthService, sessionService } from 'services'
++import { revokeAccountSessions } from 'services/accountEpoch'
++import { migrate, mock, mockedKV } from 'tests/mock'
++import { timeUtil } from 'utils'
++
++const clientId = 'naccount-user-portal'
++const serverUrl = 'https://auth.example.test'
++const sessionsPath = '/account/api/sessions'
++let db: Database
++let c: Context<typeConfig.Context>
++
++beforeEach(async () => {
++  db = await migrate()
++  db.prepare(`INSERT INTO "user"(authId, email, otpSecret)
++    VALUES ('owner', 'owner@example.test', ''), ('another', 'another@example.test', '')`).run()
++  db.prepare('UPDATE app SET redirectUris=? WHERE clientId=?').run(`${serverUrl}/account`, clientId)
++  c = new Context<typeConfig.Context>(new Request(serverUrl), {
++    env: {
++      ...process.env,
++      ...mock(db),
++      AUTH_SERVER_URL: serverUrl,
++      NACCOUNT_PORTAL_CLIENT_ID: clientId,
++      PG_CONNECTION_STRING: '',
++      SERVER_SESSION_EXPIRES_IN: 3600,
++    } as typeConfig.Bindings,
++  })
++  const entries = new Map<string, unknown>()
++  c.set('session', {
++    get: (key: string) => entries.get(key),
++    set: (key: string, value: unknown) => { entries.set(key, value) },
++  } as unknown as typeConfig.Context['Variables']['session'])
++})
++
++afterEach(() => {
++  vi.restoreAllMocks()
++  mockedKV.empty()
++  db.close()
++})
++
++const snapshot = async () => (await userModel.getByAuthId(c.env.DB, 'owner'))!
++const access = async (sub = 'owner', version = 0, client = clientId, impersonatedBy?: string) => (
++  await jwtService.genAccessToken(
++    c, ClientType.SPA, timeUtil.getCurrentTimestamp(), sub, client, 'openid profile', [], impersonatedBy, version,
++  )
++).accessToken
++const request = (token: string, method = 'DELETE', path = sessionsPath) => account.request(path, {
++  method, headers: { Authorization: `Bearer ${token}` },
++}, c.env)
++
++describe('portal account-wide sign-out', () => {
++  it('invalidates the existing access token, refresh grant and SSO without enumerating KV', async () => {
++    const user = await snapshot()
++    const ownerToken = await access()
++    const otherToken = await access('another')
++    const refreshToken = `${user.id}.existing-refresh`
++    await kvService.storeRefreshToken(c.env.KV, refreshToken, {
++      authId: user.authId, clientId, scope: 'openid profile', roles: [], securityVersion: 0,
++      expiredAt: timeUtil.getCurrentTimestamp() + 3600,
++    }, 3600)
++    sessionService.setAuthInfoSession(c, { user, request: { clientId } } as typeConfig.AuthCodeBody)
++    const refresh = () => oauthService.handleRefreshTokenTokenExchange(c, { refreshToken, clientId } as never)
++    expect((await refresh()).access_token).toBeTruthy()
++    expect(await sessionService.getPrimarySsoUser(c)).toMatchObject({ authId: 'owner' })
++    expect(await sessionService.getAuthInfoSession(c, clientId)).toBeTruthy()
++
++    const list = vi.spyOn(mockedKV, 'list')
++    const remove = vi.spyOn(mockedKV, 'delete')
++    const result = await request(ownerToken)
++    expect(result.status).toBe(200)
++    expect(await result.json()).toEqual({ success: true })
++    expect(list).not.toHaveBeenCalled()
++    expect(remove).not.toHaveBeenCalled()
++
++    expect((await request(ownerToken, 'GET')).status).toBe(401)
++    expect(await sessionService.getAuthInfoSession(c, clientId)).toBeNull()
++    expect(await sessionService.getPrimarySsoUser(c)).toBeNull()
++    expect(await kvService.getRefreshTokenBody(c, refreshToken)).toMatchObject({ authId: 'owner' })
++    await expect(refresh()).rejects.toThrow()
++    expect((await request(otherToken, 'GET')).status).toBe(200)
++    expect((await snapshot()).securityVersion).toBe(1)
++
++    const fresh = await access('owner', 1)
++    const freshSessions = await request(fresh, 'GET')
++    expect(freshSessions.status).toBe(200)
++    expect(await freshSessions.json()).toEqual({ sessions: [] })
++    expect((await request(fresh, 'GET', '/account/api/profile')).status).toBe(200)
++  })
++
++  it('allows self-service only from the portal client without impersonation', async () => {
++    expect((await request(await access('owner', 0, 'another-client'))).status).toBe(403)
++    expect((await request(await access('owner', 0, clientId, 'admin'))).status).toBe(403)
++    expect((await snapshot()).securityVersion).toBe(0)
++  })
++
++  it('does not apply a second account-wide sign-out using the same verified version', async () => {
++    const proved = await snapshot()
++    await revokeAccountSessions(c.env.DB, proved)
++    await expect(revokeAccountSessions(c.env.DB, proved)).rejects.toMatchObject({ status: 401 })
++    expect((await snapshot()).securityVersion).toBe(1)
++    expect((await request(await access('owner', 1), 'GET')).status).toBe(200)
++  })
++})
+diff --git a/server/src/__tests__/normal/naccount-optimizations.test.ts b/server/src/__tests__/normal/naccount-optimizations.test.ts
+index 2bc34d4015efb367150379b6b18de89907b79ec2..e2c6443985782563b0d3bc0d73989dbe0c649ae8 100644
+--- a/server/src/__tests__/normal/naccount-optimizations.test.ts
++++ b/server/src/__tests__/normal/naccount-optimizations.test.ts
+@@ -409,7 +409,7 @@ describe('NAccount P0-P3 end-to-end optimizations', () => {
+       )
+       expect(logoutRes.status).toBe(302)
+       expect(logoutRes.headers.get('location')).toBe('https://two.example.test/cb?state=bye-123')
+-      expect(sessionStore['naccount-primary-sso']).toBeNull()
++      expect(sessionStore).toEqual({})
+     } finally {
+       global.process.env.ENFORCE_ONE_MFA_ENROLLMENT = prevEnforce
+       global.process.env.ENABLE_USER_APP_CONSENT = prevConsent
+diff --git a/server/src/configs/type.ts b/server/src/configs/type.ts
+index 15119959871cd8fe117f3ad42edf52f725fd075a..861b3cd5d1024a1205da35ac6067bc3d3cb4cd6d 100644
+--- a/server/src/configs/type.ts
++++ b/server/src/configs/type.ts
+@@ -134,6 +134,8 @@ export interface AuthCodeBodyMfaConfig {
+ }
+ 
+ export interface AuthCodeBody {
++  browserSessionId?: string;
++  requiresBrowserSession?: true;
+   request: oauthDto.GetAuthorizeDto;
+   user: userModel.Record;
+   appId: number;
+@@ -166,6 +168,7 @@ export interface EmbeddedSessionBodyWithUser {
+ }
+ 
+ export interface AccessTokenBody {
++  browserSessionId?: string;
+   securityVersion?: number;
+   tokenType?: 'user' | 'service';
+   sub: string;
+@@ -184,6 +187,7 @@ export interface BasicAuthBody {
+ }
+ 
+ export interface RefreshTokenBody {
++  browserSessionId?: string;
+   securityVersion?: number;
+   authId: string;
+   clientId: string;
+diff --git a/server/src/handlers/identity/main.ts b/server/src/handlers/identity/main.ts
+index fcc65da8a7a9eaed30eaa04a75062533dd9a80f5..38bd2dc75be637c787c9f7003c7a7b2060f5bd1e 100644
+--- a/server/src/handlers/identity/main.ts
++++ b/server/src/handlers/identity/main.ts
+@@ -1,4 +1,5 @@
+ import { freshUser } from 'services/accountEpoch'
++import * as browserSession from 'services/browserSession'
+ import {
+   Context, TypedResponse,
+ } from 'hono'
+@@ -99,15 +100,13 @@ export const postAuthorizeRecoveryCode = async (c: Context<typeConfig.Context>)
+     isFullyAuthorized: true,
+   }
+ 
++  sessionService.markHostedSignIn(c, authCodeBody)
+   const authCode = await oauthHandler.createFullAuthorize(
+     c,
+     authCodeBody,
+   )
+ 
+-  sessionService.setAuthInfoSession(
+-    c,
+-    authCodeBody,
+-  )
++  if (!sessionService.tracksHostedSession(c, authCodeBody)) sessionService.setAuthInfoSession(c, authCodeBody)
+ 
+   const result = await identityService.processPostAuthorize(
+     c,
+@@ -208,6 +207,7 @@ export const postAuthorizeAccount = async (c: Context<typeConfig.Context>) => {
+     request,
+     mfa: mfaConfig ? mfaService.getAuthCodeBodyMfaConfig(mfaConfig) : undefined,
+   }
++  sessionService.markHostedSignIn(c, authCodeBody)
+   await kvService.storeAuthCode(
+     c.env.KV,
+     authCode,
+@@ -267,7 +267,6 @@ export const postAppConsent = async (c: Context<typeConfig.Context>) => {
+     c.env.KV,
+     bodyDto.code,
+   )
+-  if (authCodeBody) await freshUser(c, authCodeBody.user)
+   if (!authCodeBody) {
+     loggerUtil.triggerLogger(
+       c,
+@@ -277,6 +276,8 @@ export const postAppConsent = async (c: Context<typeConfig.Context>) => {
+     throw new errorConfig.Forbidden(messageConfig.RequestError.WrongAuthCode)
+   }
+ 
++  const user = await freshUser(c, authCodeBody.user)
++  await browserSession.requireActive(c, user, authCodeBody.browserSessionId)
+   await consentService.createUserAppConsent(
+     c,
+     authCodeBody.user.id,
+@@ -310,6 +311,12 @@ export const postLogout = async (c: Context<typeConfig.Context>) => {
+   )
+ 
+   if (refreshTokenBody && accessTokenBody.sub === refreshTokenBody.authId) {
++    const id = accessTokenBody.browserSessionId
++    const verified = c.get('verified_access_user')
++    if (id && id === refreshTokenBody.browserSessionId && accessTokenBody.azp === c.env.NACCOUNT_PORTAL_CLIENT_ID &&
++        accessTokenBody.azp === refreshTokenBody.clientId && verified?.token === accessTokenBody) {
++      await browserSession.revoke(c, verified.user, id, id)
++    }
+     await kvService.invalidRefreshToken(
+       c.env.KV,
+       bodyDto.refreshToken,
+diff --git a/server/src/handlers/identity/passkey.ts b/server/src/handlers/identity/passkey.ts
+index c4d5209dd7b792db72ec411afa067b8a7050e0a8..902c4e6e1118c26de0f8d4e04784977b770b9d43 100644
+--- a/server/src/handlers/identity/passkey.ts
++++ b/server/src/handlers/identity/passkey.ts
+@@ -201,15 +201,13 @@ export const postAuthorizePasskeyVerify = async (c: Context<typeConfig.Context>)
+     isFullyAuthorized: true,
+   }
+ 
++  sessionService.markHostedSignIn(c, authCodeBody)
+   const authCode = await oauthHandler.createFullAuthorize(
+     c,
+     authCodeBody,
+   )
+ 
+-  sessionService.setAuthInfoSession(
+-    c,
+-    authCodeBody,
+-  )
++  if (!sessionService.tracksHostedSession(c, authCodeBody)) sessionService.setAuthInfoSession(c, authCodeBody)
+ 
+   return c.json(await identityService.processPostAuthorize(
+     c,
+diff --git a/server/src/handlers/identity/social.ts b/server/src/handlers/identity/social.ts
+index 80f858972ab3a354f05357951bb7d3222030b078..31bb2730207851d683f432b2e9262cf5eca30aa5 100644
+--- a/server/src/handlers/identity/social.ts
++++ b/server/src/handlers/identity/social.ts
+@@ -9,7 +9,7 @@ import {
+ } from 'configs'
+ import { identityDto } from 'dtos'
+ import {
+-  appService, jwtService, kvService, userService, identityService, mfaService,
++  appService, jwtService, kvService, userService, identityService, mfaService, sessionService,
+ } from 'services'
+ import {
+   validateUtil, loggerUtil,
+@@ -59,6 +59,7 @@ export const prepareSocialAuthCode = async (
+     request,
+     mfa: mfaConfig ? mfaService.getAuthCodeBodyMfaConfig(mfaConfig) : undefined,
+   }
++  sessionService.markHostedSignIn(c, authCodeBody)
+   await kvService.storeAuthCode(
+     c.env.KV,
+     authCode,
+diff --git a/server/src/handlers/oauth.tsx b/server/src/handlers/oauth.tsx
+index 2a14dbbea65e25f5afcf9f314dc41ababf1a8211..9ead7e307badf5fb218e0cfc45bde1fd16f0b115 100644
+--- a/server/src/handlers/oauth.tsx
++++ b/server/src/handlers/oauth.tsx
+@@ -11,6 +11,7 @@ import { oauthDto } from 'dtos'
+ import {
+   appService, consentService, jwtService, kvService, oauthService, scopeService, sessionService, userService,
+ } from 'services'
++import * as browserSession from 'services/browserSession'
+ import {
+   loggerUtil, requestUtil, timeUtil, validateUtil,
+ } from 'utils'
+@@ -68,6 +69,7 @@ export const parseGetAuthorizeDto = async (c: Context<typeConfig.Context>): Prom
+ export const createFullAuthorize = async (
+   c: Context<typeConfig.Context>, authInfo: typeConfig.AuthCodeBody,
+ ) => {
++  if (authInfo.browserSessionId) await browserSession.extendForAuthorization(c, authInfo.user, authInfo.browserSessionId)
+   const authCode = genRandomString(128)
+   const { AUTHORIZATION_CODE_EXPIRES_IN: codeExpiresIn } = env(c)
+   await kvService.storeAuthCode(
+@@ -79,6 +81,8 @@ export const createFullAuthorize = async (
+       user: authInfo.user,
+       request: authInfo.request,
+       isFullyAuthorized: true,
++      browserSessionId: authInfo.browserSessionId,
++      requiresBrowserSession: authInfo.requiresBrowserSession,
+     },
+     codeExpiresIn,
+   )
+@@ -109,16 +113,16 @@ export const getAuthorize = async (c: Context<typeConfig.Context>) => {
+   const explicitForm = c.req.path === routeConfig.OauthRoute.Login && (screen === 'signup' || screen === 'reset')
+ 
+   let activeSsoSession = !explicitForm && stored && stored.request.clientId === queryDto.clientId
+-    ? { appId: stored.appId, appName: stored.appName, user: stored.user }
++    ? { appId: stored.appId, appName: stored.appName, user: stored.user, browserSessionId: stored.browserSessionId }
+     : null
+ 
+   if (!explicitForm && !activeSsoSession && (!queryDto.policy || !queryDto.policy.startsWith(oauthDto.Policy.SamSso)) && (!queryDto.policy || !queryDto.policy.startsWith(oauthDto.Policy.Oidc))) {
+-    const primaryUser = await sessionService.getPrimarySsoUser(c)
++    const primary = await sessionService.getPrimarySsoSession(c)
+     const extraAppMfa = !app.useSystemMfaConfig && (app.requireOtpMfa || app.requireEmailMfa || app.requireSmsMfa)
+-    if (primaryUser && !extraAppMfa) {
++    if (primary && !extraAppMfa) {
+       const needsConsent = await consentService.shouldCollectConsent(
+         c,
+-        primaryUser.id,
++        primary.user.id,
+         app.id,
+         queryDto.scopes,
+       )
+@@ -129,7 +133,7 @@ export const getAuthorize = async (c: Context<typeConfig.Context>) => {
+           {
+             appId: app.id,
+             appName: app.name,
+-            user: primaryUser,
++            ...primary,
+             request: queryDto,
+           },
+         )
+@@ -143,7 +147,7 @@ export const getAuthorize = async (c: Context<typeConfig.Context>) => {
+         })
+         return c.redirect(`${routeConfig.IdentityRoute.ProcessView}?${consentParams.toString()}`)
+       }
+-      activeSsoSession = { appId: app.id, appName: app.name, user: primaryUser }
++      activeSsoSession = { appId: app.id, appName: app.name, ...primary }
+     }
+   }
+ 
+@@ -151,16 +155,12 @@ export const getAuthorize = async (c: Context<typeConfig.Context>) => {
+     const authCode = await createFullAuthorize(
+       c,
+       {
+-        appId: activeSsoSession.appId,
+-        appName: activeSsoSession.appName,
+-        user: activeSsoSession.user,
++        ...activeSsoSession,
+         request: queryDto,
+       },
+     )
+     sessionService.setAuthInfoSession(c, {
+-      appId: activeSsoSession.appId,
+-      appName: activeSsoSession.appName,
+-      user: activeSsoSession.user,
++      ...activeSsoSession,
+       request: queryDto,
+     })
+ 
+@@ -371,10 +371,8 @@ export const getLogout = async (c: Context<typeConfig.Context>) => {
+     redirectTarget = app.redirectUris[0]
+   }
+ 
+-  sessionService.removeAuthInfoSession(
+-    c,
+-    queryDto.clientId,
+-  )
++  // This public redirect only clears this browser's cookie; remote revocation requires authenticated POST/DELETE.
++  sessionService.removeAuthInfoSession(c)
+ 
+   const state = c.req.query('state')
+   if (state) {
+diff --git a/server/src/handlers/user.ts b/server/src/handlers/user.ts
+index 03e4b9244300cf1b08c730a19ccced06055e8965..c595c816d268d19e45c35d9c4c51670ebaa603da 100644
+--- a/server/src/handlers/user.ts
++++ b/server/src/handlers/user.ts
+@@ -14,6 +14,7 @@ import {
+   orgService,
+   orgGroupService,
+ } from 'services'
++import * as browserSession from 'services/browserSession'
+ import { userDto } from 'dtos'
+ import {
+   cryptoUtil, loggerUtil, timeUtil, validateUtil,
+@@ -498,13 +499,15 @@ export const getUserActiveSessions = async (c: Context<typeConfig.Context>) => {
+     c,
+     authId,
+   )
+-  const activeSessions = await kvService.listActiveSessionsByUser(
++  const sessions = await kvService.listActiveSessionsByUser(
+     c.env.KV,
+     user.id,
+   )
+-  return c.json({ activeSessions: activeSessions
+-    .filter((entry) => (entry.securityVersion ?? 0) === (user.securityVersion ?? 0))
+-    .map(({ securityVersion: _version, ...entry }) => entry) })
++  const candidates = sessions.filter((entry) => (entry.securityVersion ?? 0) === (user.securityVersion ?? 0))
++  const tracked = await browserSession.activeIds(c, user, candidates.map((entry) => entry.browserSessionId))
++  return c.json({ activeSessions: candidates
++    .filter((entry) => entry.browserSessionId === undefined || tracked.has(entry.browserSessionId))
++    .map(({ securityVersion: _version, browserSessionId: _browserSessionId, ...entry }) => entry) })
+ }
+ 
+ export const deleteUserActiveSession = async (c: Context<typeConfig.Context>) => {
+diff --git a/server/src/pages/account/Account.test.tsx b/server/src/pages/account/Account.test.tsx
+index 1aad79e586677b6cd9ac755ea6eae59970f039ac..ffcba6a18ceb764c4dfe032eef83f41fd9a477f2 100644
+--- a/server/src/pages/account/Account.test.tsx
++++ b/server/src/pages/account/Account.test.tsx
+@@ -50,12 +50,28 @@ describe('ordinary-user account center', () => {
+     await waitFor(() => expect(container.textContent).toContain('user@example.test'))
+     expect(container.textContent).not.toContain('未验证')
+     expect(queryByRole(container, 'button', { name: '管理 Passkey' })).toBeNull()
++    expect(queryByRole(container, 'button', { name: '管理恢复码' })).toBeNull()
+     vi.mocked(auth.request).mockResolvedValue({ password: true, passwordRequired: true, otpRequired: false })
+     fireEvent.click(getByRole(container, 'button', { name: '修改密码' }))
+     await waitFor(() => expect(getByRole(container, 'dialog', { name: '修改密码' })).toBeTruthy())
+     await waitFor(() => expect(getByRole(container, 'button', { name: '验证身份' })).toBeTruthy())
+     expect(auth.authorize).not.toHaveBeenCalled()
+   })
++  it.each([false, true])('uses the advertised recovery policy only for eligible signed-in users (%s)', async (canUsePolicies) => {
++    vi.mocked(auth.request).mockResolvedValue({ ...config, policies: ['manage_recovery_code'] })
++    vi.mocked(auth.restore).mockResolvedValue('access')
++    vi.mocked(auth.profile).mockResolvedValue({ authId: 'user', email: 'user@example.test', emailVerified: true, canUsePolicies })
++    render(<Account />, container)
++    await waitFor(() => expect(container.textContent).toContain('user@example.test'))
++    const entry = queryByRole(container, 'button', { name: '管理恢复码' })
++    if (!canUsePolicies) {
++      expect(entry).toBeNull()
++      return
++    }
++    expect(entry).not.toBeNull()
++    fireEvent.click(entry!)
++    await waitFor(() => expect(getByRole(container, 'dialog', { name: '管理恢复码' })).toBeTruthy())
++  })
+   it('escapes account text instead of rendering HTML', async () => {
+     vi.mocked(auth.restore).mockResolvedValue('access')
+     vi.mocked(auth.profile).mockResolvedValue({ authId: 'user', email: '<img src=x onerror=alert(1)>', emailVerified: false })
+diff --git a/server/src/pages/account/Account.tsx b/server/src/pages/account/Account.tsx
+index 464eb9e6e15a811dfe49cd79dc20fe220949f939..48777d04b6bf479a57d51d1010fd463bce80b51c 100644
+--- a/server/src/pages/account/Account.tsx
++++ b/server/src/pages/account/Account.tsx
+@@ -6,12 +6,15 @@ import HostedVault from './HostedVault'
+ import InlineEdit from './InlineEdit'
+ import SecurityDialog, { SecurityAction } from './SecurityDialog'
+ import SessionsDialog from './SessionsDialog'
++import BrowserSessionsDialog from './BrowserSessionsDialog'
+ import Icon from './Icons'
+ import AuthDialog from './AuthDialog'
+ import beaver from './beaver.svg'
+ import { detectPortalLocale, persistPortalLocale, PortalLocale, portalText } from './i18n'
+ import './portal.css'
+ 
++type AuthAction = 'login' | 'signup' | 'manage_passkey' | 'manage_recovery_code'
++
+ export default function Account() {
+   const [locale, setLocale] = useState<PortalLocale>(() => detectPortalLocale())
+   const t = portalText[locale]
+@@ -28,8 +31,8 @@ export default function Account() {
+   const [section, setSection] = useState(resolveSection)
+   const [menu, setMenu] = useState(false)
+   const [dialog, setDialog] = useState<SecurityAction | null>(null)
+-  const [sessionsOpen, setSessionsOpen] = useState(false)
+-  const [authDialog, setAuthDialog] = useState<'login' | 'signup' | 'passkey' | null>(null)
++  const [sessionsOpen, setSessionsOpen] = useState<'browser' | 'renewal' | null>(null)
++  const [authDialog, setAuthDialog] = useState<AuthAction | null>(null)
+   const menuRef = useRef<HTMLDivElement>(null)
+   const menuButton = useRef<HTMLButtonElement>(null)
+   const avatarInputRef = useRef<HTMLInputElement>(null)
+@@ -139,6 +142,10 @@ export default function Account() {
+   }
+ 
+   const canManagePasskey = Boolean(config?.policies.includes('manage_passkey') && user?.canUsePolicies)
++  const canManageRecoveryCode = Boolean(config?.policies.includes('manage_recovery_code') && user?.canUsePolicies)
++  const signedOut = (message: string) => {
++    setSessionsOpen(null); setUser(null); setAccessToken(null); setInitialSocial(undefined); setNotice(message)
++  }
+ 
+   return <div class='naccount'>
+     <header class='top'>
+@@ -155,9 +162,9 @@ export default function Account() {
+           <button class='user-toggle' ref={menuButton} aria-label={t.userMenuAria} aria-expanded={menu ? 'true' : 'false'} aria-controls='user-dropdown'
+             onClick={() => setMenu(!menu)}><Icon name='user' /></button>
+           {menu && <div class='user-dropdown' id='user-dropdown'>
+-            <button disabled={busy} onClick={() => { setMenu(false); setSessionsOpen(true) }}><Icon name='devices' />{t.sessionsMenu}</button>
++            <button disabled={busy} onClick={() => { setMenu(false); setSessionsOpen('browser') }}><Icon name='devices' />{t.sessionsMenu}</button>
+             <button disabled={busy} onClick={() => { setMenu(false); void run(async () => {
+-              setUser(null); setAccessToken(null); setInitialSocial(undefined); setDialog(null); setSessionsOpen(false)
++              setUser(null); setAccessToken(null); setInitialSocial(undefined); setDialog(null); setSessionsOpen(null)
+               await auth.logout(config!, accessToken)
+             }) }}><Icon name='exit' />{t.logout}</button>
+           </div>}
+@@ -197,19 +204,24 @@ export default function Account() {
+         <div class='account-actions'>
+           <button class='btn' disabled={busy} onClick={() => setDialog(user.otpEnabled ? 'otp-disable' : 'otp-enable')}>{user.otpEnabled ? t.disableOtp : t.enableOtp}</button>
+           <button class='btn' disabled={busy} onClick={() => setDialog('password')}>{t.changePassword}</button>
+-          {canManagePasskey && <button class='btn' disabled={busy} onClick={() => setAuthDialog('passkey')}>{t.managePasskey}</button>}
+-          <button class='btn' disabled={busy} onClick={() => setSessionsOpen(true)}>{t.manageSessions}</button>
++          {canManagePasskey && <button class='btn' disabled={busy} onClick={() => setAuthDialog('manage_passkey')}>{t.managePasskey}</button>}
++          {canManageRecoveryCode && <button class='btn' disabled={busy} onClick={() => setAuthDialog('manage_recovery_code')}>{t.manageRecoveryCode}</button>}
++          <button class='btn' disabled={busy} onClick={() => setSessionsOpen('browser')}>{t.manageSessions}</button>
+           <button class='btn danger' onClick={() => setDialog('delete')}>{t.deleteAccount}</button>
+         </div>
+         </div>
+       </section>)}
+     </main>
+     {notice && <div class='toast' role='status'>{notice}</div>}
+-    {authDialog && config && <AuthDialog config={config} signup={authDialog === 'signup'} policy={authDialog === 'passkey' ? 'manage_passkey' : undefined} locale={locale}
++    {authDialog && config && <AuthDialog config={config} signup={authDialog === 'signup'}
++      policy={authDialog === 'login' || authDialog === 'signup' ? undefined : authDialog} locale={locale}
+       onClose={() => setAuthDialog(null)}
+       onAuthenticated={(token, nextUser) => { setAccessToken(token); setUser(nextUser); setInitialSocial(nextUser.social); setAuthDialog(null); setError('') }} />}
+-    {sessionsOpen && accessToken && <SessionsDialog accessToken={accessToken} locale={locale} onClose={() => setSessionsOpen(false)}
+-      onRevokedCurrent={() => { setSessionsOpen(false); setUser(null); setAccessToken(null); setInitialSocial(undefined); setNotice(t.reloginAfterChangeNotice) }} />}
++    {sessionsOpen === 'browser' && accessToken && <BrowserSessionsDialog accessToken={accessToken} locale={locale}
++      onClose={() => setSessionsOpen(null)} onApps={() => setSessionsOpen('renewal')}
++      onRevokedCurrent={() => signedOut(t.browserSessions.revoked)} />}
++    {sessionsOpen === 'renewal' && accessToken && <SessionsDialog accessToken={accessToken} locale={locale} onClose={() => setSessionsOpen('browser')}
++      onRevokedCurrent={() => signedOut(t.sessions.allRevoked)} />}
+     {dialog && accessToken && <SecurityDialog action={dialog} accessToken={accessToken} locale={locale} onClose={() => setDialog(null)}
+       onCompleted={(deleted, signInRequired = true, updatedPhone) => {
+         setDialog(null)
+diff --git a/server/src/pages/account/AuthDialog.test.tsx b/server/src/pages/account/AuthDialog.test.tsx
+index 888a06b162b3530c21c1e6b5d86ffda6f1ffbad8..98b14c402731ada7efce07a863d39079bd169f4c 100644
+--- a/server/src/pages/account/AuthDialog.test.tsx
++++ b/server/src/pages/account/AuthDialog.test.tsx
+@@ -37,9 +37,9 @@ afterEach(async () => {
+   render(null, container); container.remove(); vi.unstubAllGlobals()
+ })
+ 
+-function Host({ signup }: { signup: boolean }) {
++function Host({ signup, policy }: { signup: boolean; policy?: 'manage_recovery_code' }) {
+   const [open, setOpen] = useState(true)
+-  return <div>{open && <AuthDialog config={config} signup={signup} onClose={() => setOpen(false)} onAuthenticated={authenticated} />}</div>
++  return <div>{open && <AuthDialog config={config} signup={signup} policy={policy} onClose={() => setOpen(false)} onAuthenticated={authenticated} />}</div>
+ }
+ 
+ function mount(signup = false) {
+@@ -95,6 +95,27 @@ describe('embedded portal authentication', () => {
+     expect(authenticated).not.toHaveBeenCalled()
+     expect(window.location.pathname).toBe('/account')
+   })
++  it('requires interactive identity verification before replacing a recovery code and returns without changing the portal session', async () => {
++    const fixtureCode = 'local-test-recovery-code'
++    fetchMock.mockResolvedValueOnce(Response.json({ ...success, nextPage: View.ManageRecoveryCode }))
++      .mockResolvedValueOnce(Response.json({ success: true, recoveryCode: fixtureCode }))
++    render(<Host signup={false} policy='manage_recovery_code' />, container)
++    await waitFor(() => expect(getByRole(container, 'dialog', { name: '管理恢复码' })).toBeTruthy())
++    expect(auth.beginAuthorization).toHaveBeenCalledWith(config, 'manage_recovery_code', false, expect.any(Function))
++    expect(fetchMock).not.toHaveBeenCalled()
++    await signIn()
++    const regenerate = await waitFor(() => getByRole(container, 'button', { name: 'Regenerate' }))
++    expect(fetchMock).toHaveBeenCalledTimes(1)
++    fireEvent.click(regenerate)
++    await waitFor(() => expect(container.textContent).toContain(fixtureCode))
++    expect(fetchMock).toHaveBeenLastCalledWith('/identity/v1/manage-recovery-code', expect.objectContaining({ method: 'POST' }))
++    fireEvent.click(getByRole(container, 'button', { name: 'Back to account' }))
++    await waitFor(() => expect(container.querySelector('dialog')).toBeNull())
++    expect(container.textContent).not.toContain(fixtureCode)
++    expect(auth.restore).not.toHaveBeenCalled()
++    expect(authenticated).not.toHaveBeenCalled()
++    expect(window.location.pathname + window.location.hash).toBe('/account#apps')
++  })
+   it('discards a login response arriving after the dialog was closed', async () => {
+     let resolve!: (value: Response) => void
+     fetchMock.mockImplementation(() => new Promise<Response>((done) => { resolve = done }))
+diff --git a/server/src/pages/account/AuthDialog.tsx b/server/src/pages/account/AuthDialog.tsx
+index de1b31a18b515a36292c6c1608bb5b6367d692bc..0a0dcf7c9500656ee56263cb72a806a9a9484b97 100644
+--- a/server/src/pages/account/AuthDialog.tsx
++++ b/server/src/pages/account/AuthDialog.tsx
+@@ -8,7 +8,7 @@ import { PortalLocale, portalText } from './i18n'
+ export default function AuthDialog({ config, signup, policy, locale = 'zh', onClose, onAuthenticated }: {
+   config: auth.PortalConfig;
+   signup: boolean;
+-  policy?: string;
++  policy?: 'manage_passkey' | 'manage_recovery_code';
+   locale?: PortalLocale;
+   onClose: () => void;
+   onAuthenticated: (token: string, user: auth.Profile) => void;
+@@ -55,7 +55,10 @@ export default function AuthDialog({ config, signup, policy, locale = 'zh', onCl
+         })
+         if (!active) return
+         url.searchParams.set('locale', response.locale)
+-        flow = { url, initialProps: response.initialProps, active: true, complete: (href) => { void complete(href) } }
++        flow = {
++          url, initialProps: response.initialProps, active: true, complete: (href) => { void complete(href) },
++          close: () => { if (active) onClose() },
++        }
+         setRuntime(flow)
+       } catch {
+         if (active) setError(t.loadError)
+@@ -70,7 +73,9 @@ export default function AuthDialog({ config, signup, policy, locale = 'zh', onCl
+     }
+   }, [])
+ 
+-  return <Dialog title={policy === 'manage_passkey' ? t.passkeyTitle : t.title} locale={locale} heading={false} onClose={onClose}>
++  const title = policy === 'manage_passkey' ? t.passkeyTitle
++    : policy === 'manage_recovery_code' ? portalText[locale].manageRecoveryCode : t.title
++  return <Dialog title={title} locale={locale} heading={false} onClose={onClose}>
+     {error ? <p class='error-inline' role='alert'>{error}</p> : completing ? <p role='status'>{t.completing}</p> : runtime
+       ? <AuthRuntimeContext.Provider value={runtime}><Main /></AuthRuntimeContext.Provider>
+       : <p role='status'>{t.loading}</p>}
+diff --git a/server/src/pages/account/BrowserSessionsDialog.test.tsx b/server/src/pages/account/BrowserSessionsDialog.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1311571171377cac6c53fb949a504913931fe02
+--- /dev/null
++++ b/server/src/pages/account/BrowserSessionsDialog.test.tsx
+@@ -0,0 +1,98 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { render } from 'hono/jsx/dom'
++import { fireEvent, getByRole, queryByRole, waitFor } from '@testing-library/dom'
++import BrowserSessionsDialog from './BrowserSessionsDialog'
++import * as auth from './auth'
++
++vi.mock('./auth', () => ({ request: vi.fn(), clearSession: vi.fn() }))
++
++const api = vi.mocked(auth.request)
++const current = { id: 'here', browser: 'Chrome', platform: 'Windows', current: true, createdAt: 1800000000 }
++const remote = { id: 'there', browser: 'Firefox', platform: 'Android', current: false, createdAt: 1790000000 }
++const page = { currentKnown: true, sessions: [current, remote], nextCursor: null }
++const headers = { Authorization: 'Bearer fixture' }
++const changed = vi.fn()
++const apps = vi.fn()
++let container: HTMLDivElement
++const button = (name: string | RegExp) => getByRole(container, 'button', { name })
++const mount = (locale: 'zh' | 'en' = 'en') => render(
++  <BrowserSessionsDialog accessToken='fixture' locale={locale} onClose={vi.fn()} onApps={apps} onRevokedCurrent={changed} />,
++  container,
++)
++
++beforeEach(() => {
++  vi.resetAllMocks()
++  HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', '') }
++  HTMLDialogElement.prototype.close = function () { this.removeAttribute('open') }
++  container = document.createElement('div')
++  document.body.appendChild(container)
++})
++
++afterEach(() => {
++  render(null, container)
++  container.remove()
++})
++
++describe('browser sessions dialog', () => {
++  it('identifies sessions by source and recorded time and cancels safely', async () => {
++    api.mockResolvedValueOnce(page)
++    mount()
++    const target = await waitFor(() => button(/^Sign out Firefox/))
++    expect(container.textContent).toContain('Current session')
++    expect(Array.from(container.querySelectorAll('time'), (entry) => entry.dateTime))
++      .toEqual([current, remote].map((item) => new Date(item.createdAt * 1000).toISOString()))
++    fireEvent.click(target)
++    await waitFor(() => expect(document.activeElement).toBe(button('Cancel')))
++    fireEvent.click(button('Cancel'))
++    await waitFor(() => expect(document.activeElement).toBe(button(/^Sign out Firefox/)))
++    expect(api).toHaveBeenCalledTimes(1)
++  })
++
++  it('does not clear local credentials on failure or when signing out another browser', async () => {
++    api.mockResolvedValueOnce(page)
++      .mockRejectedValueOnce(new Error('offline'))
++      .mockResolvedValueOnce({ success: true })
++      .mockResolvedValueOnce({ ...page, sessions: [current] })
++    mount()
++    fireEvent.click(await waitFor(() => button(/^Sign out Firefox/)))
++    fireEvent.click(await waitFor(() => button('Confirm sign-out')))
++    await waitFor(() => expect(getByRole(container, 'alert').textContent).toContain('Could not confirm'))
++    expect(auth.clearSession).not.toHaveBeenCalled()
++    fireEvent.click(button('Confirm sign-out'))
++    await waitFor(() => expect(container.querySelectorAll('time')).toHaveLength(1))
++    expect(api).toHaveBeenCalledWith('/account/api/browser-sessions/there', { method: 'DELETE', headers })
++    expect(auth.clearSession).not.toHaveBeenCalled()
++    expect(changed).not.toHaveBeenCalled()
++  })
++
++  it('calls the bulk endpoint and clears credentials only after current sign-out succeeds', async () => {
++    api.mockResolvedValueOnce(page)
++      .mockResolvedValueOnce({ success: true, revoked: 1 })
++      .mockResolvedValueOnce({ ...page, sessions: [current] })
++      .mockResolvedValueOnce({ success: true })
++    mount('zh')
++    fireEvent.click(await waitFor(() => button('退出其他会话')))
++    fireEvent.click(await waitFor(() => button('确认退出')))
++    await waitFor(() => expect(getByRole(container, 'status').textContent).toBe('会话已退出'))
++    expect(api).toHaveBeenCalledWith('/account/api/browser-sessions', { method: 'DELETE', headers })
++    expect(auth.clearSession).not.toHaveBeenCalled()
++    fireEvent.click(await waitFor(() => button(/^退出 Chrome/)))
++    fireEvent.click(await waitFor(() => button('确认退出')))
++    await waitFor(() => expect(changed).toHaveBeenCalledOnce())
++    expect(api).toHaveBeenLastCalledWith('/account/api/browser-sessions/here', { method: 'DELETE', headers })
++    expect(auth.clearSession).toHaveBeenCalledOnce()
++  })
++
++  it('keeps legacy sessions distinct and passes the cursor as data', async () => {
++    api.mockResolvedValueOnce({ currentKnown: false, sessions: [remote], nextCursor: 'next + & cursor' })
++      .mockResolvedValueOnce({ currentKnown: false, sessions: [], nextCursor: null })
++    mount()
++    fireEvent.click(await waitFor(() => button('Next page')))
++    await waitFor(() => expect(container.textContent).toContain('No browser sessions to manage'))
++    expect(queryByRole(container, 'button', { name: 'Sign out other sessions' })).toBeNull()
++    expect(api).toHaveBeenLastCalledWith('/account/api/browser-sessions?cursor=next%20%2B%20%26%20cursor',
++      { headers, signal: expect.any(AbortSignal) })
++    fireEvent.click(button('App renewals and sign out all'))
++    expect(apps).toHaveBeenCalledOnce()
++  })
++})
+diff --git a/server/src/pages/account/BrowserSessionsDialog.tsx b/server/src/pages/account/BrowserSessionsDialog.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..03885f5bca61dfef626dcff4dbc886a1f9afa9bf
+--- /dev/null
++++ b/server/src/pages/account/BrowserSessionsDialog.tsx
+@@ -0,0 +1,129 @@
++import { useEffect, useRef, useState } from 'hono/jsx'
++import Dialog from './Dialog'
++import * as auth from './auth'
++import { PortalLocale, portalText } from './i18n'
++
++interface BrowserSession {
++  id: string;
++  browser: string;
++  platform: string;
++  createdAt: number;
++  current: boolean;
++}
++interface Page {
++  sessions: BrowserSession[];
++  currentKnown: boolean;
++  nextCursor: string | null;
++}
++type Intent = BrowserSession | 'others'
++const endpoint = '/account/api/browser-sessions'
++
++export default function BrowserSessionsDialog({ accessToken, locale, onClose, onApps, onRevokedCurrent }: {
++  accessToken: string;
++  locale: PortalLocale;
++  onClose: () => void;
++  onApps: () => void;
++  onRevokedCurrent: () => void;
++}) {
++  const t = portalText[locale].browserSessions
++  const [page, setPage] = useState<Page | null>(null)
++  const [intent, setIntent] = useState<Intent | null>(null)
++  const [loadError, setLoadError] = useState(false)
++  const [writeError, setWriteError] = useState(false)
++  const [notice, setNotice] = useState('')
++  const [busy, setBusy] = useState(false)
++  const [cursor, setCursor] = useState<string | null>(null)
++  const [revision, refresh] = useState(0)
++  const cancelButton = useRef<HTMLButtonElement>(null)
++  const appsButton = useRef<HTMLButtonElement>(null)
++  const opener = useRef<HTMLElement | null>(null)
++  const headers = { Authorization: 'Bearer ' + accessToken }
++
++  useEffect(() => {
++    const controller = new AbortController()
++    setPage(null); setLoadError(false)
++    const url = cursor ? `${endpoint}?cursor=${encodeURIComponent(cursor)}` : endpoint
++    void auth.request<Page>(url, { headers, signal: controller.signal })
++      .then((result) => { if (!controller.signal.aborted) setPage(result) })
++      .catch(() => { if (!controller.signal.aborted) setLoadError(true) })
++    return () => controller.abort()
++  }, [accessToken, cursor, revision])
++
++  useEffect(() => {
++    if (intent) cancelButton.current?.focus()
++  }, [intent])
++
++  const begin = (next: Intent, event: MouseEvent) => {
++    opener.current = event.currentTarget as HTMLElement
++    setWriteError(false); setNotice(''); setIntent(next)
++  }
++  const cancel = () => {
++    setIntent(null); setWriteError(false)
++    requestAnimationFrame(() => {
++      if (opener.current?.isConnected) opener.current.focus()
++      else appsButton.current?.focus()
++    })
++  }
++  const confirm = async () => {
++    if (!intent || busy) return
++    setBusy(true); setWriteError(false)
++    try {
++      const target = intent === 'others' ? endpoint : `${endpoint}/${encodeURIComponent(intent.id)}`
++      const result = await auth.request<{ success: boolean; revoked?: number }>(target, { method: 'DELETE', headers })
++      if (result.success !== true) throw new Error('BROWSER_SESSION_NOT_REVOKED')
++      if (intent !== 'others' && intent.current) {
++        auth.clearSession()
++        onRevokedCurrent()
++        return
++      }
++      setNotice(intent === 'others' && result.revoked === 0 ? t.noOthers : t.revoked)
++      setPage(null); setIntent(null); setCursor(null); refresh((value) => value + 1)
++      requestAnimationFrame(() => appsButton.current?.focus())
++    } catch {
++      setWriteError(true)
++    } finally {
++      setBusy(false)
++    }
++  }
++
++  const label = (item: BrowserSession) => [item.browser, item.platform].filter(Boolean).join(' · ') || t.unknown
++  const date = (when: number) => new Date(when * 1000).toLocaleString(locale === 'zh' ? 'zh-CN' : 'en')
++  const identify = (item: BrowserSession) => `${label(item)}${item.current ? ` (${t.current})` : ''} — ${date(item.createdAt)}`
++  return <Dialog title={t.title} locale={locale} busy={busy} onClose={onClose}>
++    {writeError && <p role='alert' class='error-inline'>{t.writeError}</p>}
++    {intent && <>
++      <p>{intent === 'others' ? t.confirmOthers : `${t.confirmOne} ${identify(intent)}`}</p>
++      <div class='form-actions session-actions'>
++        <button type='button' class='btn danger' disabled={busy} onClick={() => { void confirm() }}>{t.confirm}</button>
++        <button ref={cancelButton} type='button' class='btn' disabled={busy} onClick={cancel}>{portalText[locale].sessions.cancel}</button>
++      </div>
++    </>}
++    <div hidden={intent !== null}>
++      <p class='muted'>{t.description}</p>
++      {notice && <p role='status'>{notice}</p>}
++      {loadError ? <p role='alert' class='error-inline'>{t.loadError}</p> : !page ? <p role='status'>{portalText[locale].sessions.loading}</p> : <>
++        {!page.currentKnown && <p class='muted'>{t.currentUnknown}</p>}
++        {page.sessions.length === 0 ? <p class='muted'>{t.empty}</p> : <ul class='session-list'>
++          {page.sessions.map((item) => <li key={item.id} class='session-row'>
++            <div class='session-meta'>
++              <strong>{label(item)}</strong>
++              {item.current && <span class='session-current'>{t.current}</span>}
++              <span class='muted'>{t.started}: <time dateTime={new Date(item.createdAt * 1000).toISOString()}>{date(item.createdAt)}</time></span>
++            </div>
++            <button type='button' class='btn danger' aria-label={`${t.signOut} ${identify(item)}`}
++              onClick={(event) => begin(item, event)}>{t.signOut}</button>
++          </li>)}
++        </ul>}
++        {(cursor || page.nextCursor) && <div class='form-actions session-actions'>
++          {cursor && <button type='button' class='btn' onClick={() => setCursor(null)}>{t.firstPage}</button>}
++          {page.nextCursor && <button type='button' class='btn' onClick={() => setCursor(page.nextCursor)}>{t.nextPage}</button>}
++        </div>}
++      </>}
++      <div class='form-actions session-actions'>
++        {loadError && <button type='button' class='btn' onClick={() => refresh((value) => value + 1)}>{portalText[locale].retry}</button>}
++        {page?.currentKnown && <button type='button' class='btn danger' onClick={(event) => begin('others', event)}>{t.others}</button>}
++        <button ref={appsButton} type='button' class='btn' onClick={onApps}>{t.appRenewals}</button>
++      </div>
++    </div>
++  </Dialog>
++}
+diff --git a/server/src/pages/account/SessionsDialog.test.tsx b/server/src/pages/account/SessionsDialog.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..3291274efac8b9cceb0024ec5dd0892f24342c28
+--- /dev/null
++++ b/server/src/pages/account/SessionsDialog.test.tsx
+@@ -0,0 +1,89 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { render } from 'hono/jsx/dom'
++import { fireEvent, getByRole, waitFor } from '@testing-library/dom'
++import SessionsDialog from './SessionsDialog'
++import * as auth from './auth'
++
++vi.mock('./auth', () => ({ request: vi.fn(), clearSession: vi.fn() }))
++
++let container: HTMLDivElement
++const revoked = vi.fn()
++const closed = vi.fn()
++const api = vi.mocked(auth.request)
++
++beforeEach(() => {
++  vi.resetAllMocks()
++  HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', '') }
++  HTMLDialogElement.prototype.close = function () { this.removeAttribute('open') }
++  container = document.createElement('div')
++  document.body.appendChild(container)
++})
++
++afterEach(() => {
++  render(null, container)
++  container.remove()
++})
++
++const mount = (locale: 'zh' | 'en' = 'zh') => render(
++  <SessionsDialog accessToken='fixture' locale={locale} onClose={closed} onRevokedCurrent={revoked} />,
++  container,
++)
++const button = (name: string) => getByRole(container, 'button', { name })
++
++describe('portal session management', () => {
++  it('can confirm account-wide sign-out even when the app session list is empty', async () => {
++    api.mockResolvedValueOnce({ sessions: [] })
++    mount()
++    await waitFor(() => expect(container.textContent).toContain('未找到可续期的应用会话'))
++
++    fireEvent.click(button('退出所有会话'))
++    await waitFor(() => expect(document.activeElement).toBe(button('取消')))
++    expect(container.textContent).toContain('单点登录')
++    expect(api).toHaveBeenCalledTimes(1)
++    fireEvent.click(button('取消'))
++    await waitFor(() => expect(document.activeElement).toBe(button('退出所有会话')))
++    expect(api).toHaveBeenCalledTimes(1)
++
++    let acknowledge!: (value: { success: boolean }) => void
++    api.mockImplementationOnce(() => new Promise((resolve) => { acknowledge = resolve }) as ReturnType<typeof auth.request>)
++    fireEvent.click(button('退出所有会话'))
++    await waitFor(() => expect(button('确认退出所有会话')).toBeTruthy())
++    fireEvent.click(button('确认退出所有会话'))
++    expect(api).toHaveBeenLastCalledWith('/account/api/sessions', {
++      method: 'DELETE', headers: { Authorization: 'Bearer fixture' },
++    })
++    expect(auth.clearSession).not.toHaveBeenCalled()
++    expect(revoked).not.toHaveBeenCalled()
++    acknowledge({ success: true })
++    await waitFor(() => expect(revoked).toHaveBeenCalledOnce())
++    expect(auth.clearSession).toHaveBeenCalledOnce()
++  })
++
++  it('reports a failed sign-out without clearing local credentials', async () => {
++    api.mockRejectedValueOnce(new Error('fixture list failure')).mockRejectedValueOnce(new Error('fixture write failure'))
++    mount('en')
++    await waitFor(() => expect(getByRole(container, 'alert').textContent).toContain('Unable to load'))
++    fireEvent.click(button('Sign out all sessions'))
++    await waitFor(() => expect(button('Confirm sign-out for all sessions')).toBeTruthy())
++    fireEvent.click(button('Confirm sign-out for all sessions'))
++    await waitFor(() => expect(getByRole(container, 'alert').textContent).toContain('Could not confirm sign-out'))
++    expect(auth.clearSession).not.toHaveBeenCalled()
++    expect(revoked).not.toHaveBeenCalled()
++  })
++
++  it('revokes one app renewal without implying a device signed out', async () => {
++    api.mockResolvedValueOnce({
++      sessions: [{ sessionId: 'fixture-id', clientId: 'fixture-app', appName: 'Fixture App', expiresAt: 2000000000 }],
++    }).mockResolvedValueOnce({ success: true })
++    mount()
++    await waitFor(() => expect(container.textContent).toContain('Fixture App'))
++    expect(container.textContent).not.toContain('登录时间')
++    fireEvent.click(button('撤销续期'))
++    await waitFor(() => expect(container.textContent).not.toContain('Fixture App'))
++    expect(api).toHaveBeenLastCalledWith('/account/api/sessions/fixture-id', {
++      method: 'DELETE', headers: { Authorization: 'Bearer fixture' },
++    })
++    expect(auth.clearSession).not.toHaveBeenCalled()
++    expect(revoked).not.toHaveBeenCalled()
++  })
++})
+diff --git a/server/src/pages/account/SessionsDialog.tsx b/server/src/pages/account/SessionsDialog.tsx
+index 123165433ded459792ee31b46402346185849027..42523e36c1345520f98d19fd7228bd4f8cbd1f85 100644
+--- a/server/src/pages/account/SessionsDialog.tsx
++++ b/server/src/pages/account/SessionsDialog.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useState } from 'hono/jsx'
++import { useEffect, useRef, useState } from 'hono/jsx'
+ import Dialog from './Dialog'
+ import * as auth from './auth'
+ import { PortalLocale, portalText } from './i18n'
+@@ -7,7 +7,6 @@ export interface ActiveSessionItem {
+   sessionId: string;
+   clientId: string;
+   appName: string;
+-  createdAt: number;
+   expiresAt: number;
+ }
+ 
+@@ -20,20 +19,28 @@ export default function SessionsDialog({ accessToken, locale = 'zh', onClose, on
+   const t = portalText[locale].sessions
+   const [sessions, setSessions] = useState<ActiveSessionItem[] | null>(null)
+   const [busy, setBusy] = useState(false)
+-  const [error, setError] = useState('')
++  const [loadFailed, setLoadFailed] = useState(false)
++  const [error, setError] = useState<'one' | 'all' | null>(null)
++  const [confirmAll, setConfirmAll] = useState(false)
++  const allButton = useRef<HTMLButtonElement>(null)
++  const backButton = useRef<HTMLButtonElement>(null)
+ 
+   useEffect(() => {
+     let stale = false
+     const controller = new AbortController()
+-    setError('')
++    setSessions(null); setLoadFailed(false)
+     void auth.request<{ sessions: ActiveSessionItem[] }>('/account/api/sessions', {
+       headers: { Authorization: 'Bearer ' + accessToken },
+       signal: controller.signal,
+     })
+       .then((res) => { if (!stale) setSessions(res.sessions) })
+-      .catch(() => { if (!stale) setError(t.loadError) })
++      .catch(() => { if (!stale) setLoadFailed(true) })
+     return () => { stale = true; controller.abort() }
+-  }, [accessToken, locale])
++  }, [accessToken])
++
++  useEffect(() => {
++    if (confirmAll) backButton.current?.focus()
++  }, [confirmAll])
+ 
+   const formatTime = (epochSeconds: number) => {
+     try {
+@@ -45,7 +52,7 @@ export default function SessionsDialog({ accessToken, locale = 'zh', onClose, on
+ 
+   const revokeOne = async (sessionId: string) => {
+     if (busy) return
+-    setBusy(true); setError('')
++    setBusy(true); setError(null)
+     try {
+       await auth.request(`/account/api/sessions/${encodeURIComponent(sessionId)}`, {
+         method: 'DELETE',
+@@ -53,7 +60,7 @@ export default function SessionsDialog({ accessToken, locale = 'zh', onClose, on
+       })
+       setSessions((prev) => prev ? prev.filter((item) => item.sessionId !== sessionId) : prev)
+     } catch {
+-      setError(t.loadError)
++      setError('one')
+     } finally {
+       setBusy(false)
+     }
+@@ -61,7 +68,7 @@ export default function SessionsDialog({ accessToken, locale = 'zh', onClose, on
+ 
+   const revokeAll = async () => {
+     if (busy) return
+-    setBusy(true); setError('')
++    setBusy(true); setError(null)
+     try {
+       await auth.request('/account/api/sessions', {
+         method: 'DELETE',
+@@ -70,29 +77,38 @@ export default function SessionsDialog({ accessToken, locale = 'zh', onClose, on
+       auth.clearSession()
+       onRevokedCurrent()
+     } catch {
+-      setError(t.loadError)
++      setError('all')
+       setBusy(false)
+     }
+   }
+ 
+   return <Dialog title={t.title} locale={locale} busy={busy} onClose={onClose}>
+-    {error && <p role='alert' class='error-inline'>{error}</p>}
+-    {!sessions ? !error && <p role='status'>{t.loading}</p> : !sessions.length ? <p class='muted'>{t.empty}</p> : (
+-      <ul class='session-list'>
+-        {sessions.map((item) => (
+-          <li key={item.sessionId} class='session-row'>
+-            <div class='session-meta'>
+-              <strong>{item.appName || item.clientId}</strong>
+-              <span class='muted'>{t.issuedAt}: {formatTime(item.createdAt)} · {t.expiresAt}: {formatTime(item.expiresAt)}</span>
+-            </div>
+-            <button type='button' class='btn danger' disabled={busy} onClick={() => { void revokeOne(item.sessionId) }}>{t.revokeOne}</button>
+-          </li>
+-        ))}
+-      </ul>
+-    )}
+-    <div class='form-actions'>
+-      {!!sessions?.length && <button type='button' class='btn danger' disabled={busy} onClick={() => { void revokeAll() }}>{t.revokeAll}</button>}
+-      <button type='button' class='btn' disabled={busy} onClick={onClose}>{t.close}</button>
++    {error && <p role='alert' class='error-inline'>{error === 'one' ? t.revokeOneError : t.revokeAllError}</p>}
++    {confirmAll ? <p>{t.confirmAllDescription}</p> : <>
++      <p class='muted'>{t.listDescription}</p>
++      {loadFailed ? <p role='alert' class='error-inline'>{t.loadError}</p> : !sessions ? <p role='status'>{t.loading}</p> : !sessions.length ? <p class='muted'>{t.empty}</p> : (
++        <ul class='session-list'>
++          {sessions.map((item) => (
++            <li key={item.sessionId} class='session-row'>
++              <div class='session-meta'>
++                <strong>{item.appName || item.clientId}</strong>
++                <span class='muted'>{t.expiresAt}: {formatTime(item.expiresAt)}</span>
++              </div>
++              <button type='button' class='btn danger' disabled={busy} onClick={() => { void revokeOne(item.sessionId) }}>{t.revokeOne}</button>
++            </li>
++          ))}
++        </ul>
++      )}
++    </>}
++    <div class='form-actions session-actions'>
++      <button ref={allButton} type='button' class='btn danger' disabled={busy} onClick={() => {
++        if (confirmAll) void revokeAll()
++        else { setError(null); setConfirmAll(true) }
++      }}>{confirmAll ? t.confirmAll : t.revokeAll}</button>
++      <button ref={backButton} type='button' class='btn' disabled={busy} onClick={() => {
++        if (!confirmAll) onClose()
++        else { setError(null); setConfirmAll(false); allButton.current?.focus() }
++      }}>{confirmAll ? t.cancel : t.close}</button>
+     </div>
+   </Dialog>
+ }
+diff --git a/server/src/pages/account/i18n.ts b/server/src/pages/account/i18n.ts
+index 0a514ae9f980c72928e589f36d2342550a4b1ea5..308d86a38158ecdcc799d5ecb6a90e6f12799672 100644
+--- a/server/src/pages/account/i18n.ts
++++ b/server/src/pages/account/i18n.ts
+@@ -46,7 +46,7 @@ export const portalText = {
+     supportAria: '联系客服',
+     supportUnavailable: '客服暂未开放',
+     userMenuAria: '用户菜单',
+-    sessionsMenu: '登录设备管理',
++    sessionsMenu: '会话管理',
+     logout: '退出登录',
+     processing: '正在处理…',
+     retry: '重试',
+@@ -74,7 +74,29 @@ export const portalText = {
+     enableOtp: '启用两步验证',
+     changePassword: '修改密码',
+     managePasskey: '管理 Passkey',
+-    manageSessions: '登录设备',
++    manageRecoveryCode: '管理恢复码',
++    manageSessions: '管理会话',
++    browserSessions: {
++      title: '浏览器会话',
++      description: '浏览器和系统名称仅供辨认。退出后，该会话不能再向 NAccount 续期、单点登录或使用旧令牌。独立应用的登录状态可能继续有效。',
++      current: '当前会话',
++      currentUnknown: '这次登录未关联浏览器会话。重新登录后可使用「退出其他会话」。',
++      unknown: '未知浏览器',
++      started: '登录时间',
++      empty: '没有可管理的浏览器会话',
++      loadError: '无法读取浏览器会话。',
++      writeError: '无法确认会话是否已退出。',
++      signOut: '退出',
++      others: '退出其他会话',
++      confirm: '确认退出',
++      confirmOne: '确定要退出此会话吗？',
++      confirmOthers: '退出其他已登记的浏览器会话，保留当前会话？旧版未登记的登录不受影响。',
++      revoked: '会话已退出',
++      noOthers: '没有需要退出的其他浏览器会话',
++      appRenewals: '应用续期与全部退出',
++      firstPage: '返回最新',
++      nextPage: '下一页',
++    },
+     deleteAccount: '删除账户',
+     accountDeletedNotice: '账户已注销',
+     phoneUpdatedNotice: '手机号已更新',
+@@ -182,14 +204,20 @@ export const portalText = {
+       confirm: '确认',
+     },
+     sessions: {
+-      title: '登录设备与活跃会话',
+-      loading: '正在读取活跃会话…',
+-      loadError: '无法读取活跃会话，请稍后重试。',
+-      empty: '当前没有活跃的持久化会话。',
+-      issuedAt: '登录时间',
++      title: '会话管理',
++      loading: '正在读取应用会话…',
++      loadError: '无法读取应用会话，可关闭后重新打开。',
++      empty: '未找到可续期的应用会话。',
++      listDescription: '列表仅显示可续期的应用会话，不代表已登录的设备。撤销续期不会立即退出应用。',
+       expiresAt: '到期时间',
+-      revokeOne: '下线',
+-      revokeAll: '下线全部会话',
++      revokeOne: '撤销续期',
++      revokeOneError: '未能确认续期已撤销，请重新打开列表查看。',
++      revokeAll: '退出所有会话',
++      confirmAll: '确认退出所有会话',
++      confirmAllDescription: '你将退出当前账号，所有 NAccount 登录会话（含单点登录）将失效。仅在本地验证令牌的应用可能继续使用原令牌，直到它过期。',
++      revokeAllError: '未能确认所有会话已退出，请重新登录后查看。',
++      allRevoked: '所有 NAccount 会话已退出，请重新登录。',
++      cancel: '取消',
+       close: '关闭',
+     },
+     vault: {
+@@ -246,7 +274,29 @@ export const portalText = {
+     enableOtp: 'Enable 2FA',
+     changePassword: 'Change password',
+     managePasskey: 'Manage Passkey',
++    manageRecoveryCode: 'Manage recovery code',
+     manageSessions: 'Sessions',
++    browserSessions: {
++      title: 'Browser sessions',
++      description: 'Browser and system labels are approximate. Signing out stops renewal, single sign-on and online token use at NAccount. Apps with independent sessions may stay signed in.',
++      current: 'Current session',
++      currentUnknown: 'This sign-in is not linked to a browser session. Sign in again to use “Sign out other sessions”.',
++      unknown: 'Unknown browser',
++      started: 'Signed in',
++      empty: 'No browser sessions to manage',
++      loadError: 'Unable to load browser sessions.',
++      writeError: 'Could not confirm session sign-out.',
++      signOut: 'Sign out',
++      others: 'Sign out other sessions',
++      confirm: 'Confirm sign-out',
++      confirmOne: 'Sign out this session?',
++      confirmOthers: 'Sign out other tracked browser sessions and keep this one? Older untracked sign-ins are unaffected.',
++      revoked: 'Session signed out',
++      noOthers: 'No other browser sessions to sign out',
++      appRenewals: 'App renewals and sign out all',
++      firstPage: 'Back to latest',
++      nextPage: 'Next page',
++    },
+     deleteAccount: 'Delete account',
+     accountDeletedNotice: 'Account deleted',
+     phoneUpdatedNotice: 'Phone number updated',
+@@ -354,14 +404,20 @@ export const portalText = {
+       confirm: 'Confirm',
+     },
+     sessions: {
+-      title: 'Active Devices & Sessions',
+-      loading: 'Loading active sessions…',
+-      loadError: 'Unable to load active sessions.',
+-      empty: 'No active persistent sessions found.',
+-      issuedAt: 'Signed in',
++      title: 'Session management',
++      loading: 'Loading app sessions…',
++      loadError: 'Unable to load app sessions. Close and reopen to retry.',
++      empty: 'No renewable app sessions found.',
++      listDescription: 'This list shows renewable app sessions, not signed-in devices. Revoking renewal does not sign you out of an app immediately.',
+       expiresAt: 'Expires',
+-      revokeOne: 'Revoke',
+-      revokeAll: 'Revoke all sessions',
++      revokeOne: 'Revoke renewal',
++      revokeOneError: 'Could not confirm revocation. Reopen the list to check.',
++      revokeAll: 'Sign out all sessions',
++      confirmAll: 'Confirm sign-out for all sessions',
++      confirmAllDescription: 'This signs you out and invalidates all NAccount login sessions, including single sign-on. Apps that validate tokens offline may still accept existing tokens until they expire.',
++      revokeAllError: 'Could not confirm sign-out for all sessions. Sign in again to check.',
++      allRevoked: 'All NAccount sessions signed out. Please sign in again.',
++      cancel: 'Cancel',
+       close: 'Close',
+     },
+     vault: {
+diff --git a/server/src/pages/account/portal.css b/server/src/pages/account/portal.css
+index 1b703892547e39c482ad916827ddc0abe809e748..00836c0c716ae074c92563c8de7fd7653f22df9a 100644
+--- a/server/src/pages/account/portal.css
++++ b/server/src/pages/account/portal.css
+@@ -30,6 +30,13 @@ html:has(.naccount){scrollbar-gutter:stable;background:#06080d;color-scheme:dark
+ @media(max-width:680px){.naccount .top{height:65px;padding:0 12px;gap:14px}.naccount .brand img{width:36px;height:36px}.naccount .topnav{gap:14px;font-size:13px;white-space:nowrap}.naccount .topright{gap:6px}.naccount .user-toggle{width:32px;height:32px}.naccount .layout{padding:24px 16px}.naccount .card-body{padding:0 20px 24px}.naccount .card-cover{height:88px}.naccount .card-person{gap:12px;align-items:flex-start}.naccount .card-avatar{width:76px;height:76px}.naccount .card-avatar svg{width:34px;height:34px}.naccount .card-details{padding-top:34px}.naccount .nickname{font-size:19px}.naccount .card-id{font-size:10px}.naccount .binding-row{gap:14px}.naccount .binding-value{gap:8px;font-size:13px}.naccount .account-actions{gap:6px}.naccount .account-actions .btn{font-size:11px}.naccount .tabs{padding:14px 20px}.naccount .tabs button{padding:8px 12px}.naccount .application-card{min-height:500px}.naccount .empty{min-height:420px}.naccount .portal-dialog{padding:20px}}
+ @media(prefers-reduced-motion:reduce){.naccount *{transition:none!important;scroll-behavior:auto!important}}
+ 
++@media(max-width:420px){
++  .naccount .top{height:auto;display:grid;grid-template-columns:auto minmax(0,1fr);grid-template-areas:'brand controls' 'nav nav';column-gap:12px;row-gap:0;padding-top:8px}
++  .naccount .brand{grid-area:brand}
++  .naccount .topnav{grid-area:nav;min-height:40px;gap:0;justify-content:space-between}
++  .naccount .topright{grid-area:controls}
++}
++
+ .naccount .otp-setup{display:flex;flex-direction:column;align-items:center;gap:18px}.naccount .secret-value{display:block;padding:12px;margin:12px 0;background:var(--surface);border:1px solid var(--line);overflow-wrap:anywhere;user-select:all}.naccount .recovery-check{display:flex;align-items:center;gap:10px;margin:16px 0}.naccount .recovery-check input{width:18px;height:18px;accent-color:var(--yellow)}
+ 
+ /* Existing authentication primitives inherit the portal's semantic roles only inside the modal. */
+@@ -53,4 +60,6 @@ html:has(.naccount){scrollbar-gutter:stable;background:#06080d;color-scheme:dark
+ .naccount .account-actions{flex-wrap:wrap}.naccount .lang-toggle{min-width:44px;padding:0 10px;height:38px;font-size:12px;font-weight:600}
+ .naccount .app-info{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}.naccount .app-actions{display:flex;align-items:center;gap:8px;margin-left:auto;flex-shrink:0}
+ .naccount .session-list{list-style:none;padding:0;margin:0}.naccount .session-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}.naccount .session-meta{display:flex;flex-direction:column;gap:4px;min-width:0}
++.naccount .session-list{max-block-size:36dvh;overflow-y:auto}.naccount .session-meta{overflow-wrap:anywhere}.naccount .session-actions{flex-wrap:wrap}
++.naccount .session-current{color:var(--green);font-size:12px}.naccount .session-actions .btn{max-width:100%;white-space:normal}
+ .naccount .card-avatar{overflow:hidden;padding:0}.naccount .card-avatar-img{width:100%;height:100%;object-fit:cover;display:block}
+diff --git a/server/src/pages/blocks/ManageRecoveryCode.tsx b/server/src/pages/blocks/ManageRecoveryCode.tsx
+index 08bb68ca0f4036f3fb72df4d5b1f30cafe4f7d2a..83aa84eb94636bde86e0c990db3a7ea54dbcf833 100644
+--- a/server/src/pages/blocks/ManageRecoveryCode.tsx
++++ b/server/src/pages/blocks/ManageRecoveryCode.tsx
+@@ -14,6 +14,7 @@ export interface ManageRecoveryCodeProps {
+   onRegenerate: () => void;
+   submitError: string | null;
+   redirectUri: string;
++  onReturn?: () => void;
+   isGenerating: boolean;
+ }
+ 
+@@ -24,6 +25,7 @@ const ManageRecoveryCode = ({
+   onRegenerate,
+   submitError,
+   redirectUri,
++  onReturn,
+   isGenerating,
+ }: ManageRecoveryCodeProps) => {
+   return (
+@@ -55,12 +57,13 @@ const ManageRecoveryCode = ({
+           onClick={onRegenerate}
+         />
+       </div>
+-      <a
+-        className='mt-6'
+-        href={redirectUri}
+-      >
+-        {manageRecoveryCode.redirect[locale]}
+-      </a>
++      {onReturn ? (
++        <button type='button' class='btn mt-6' disabled={isGenerating} onClick={onReturn}>
++          {manageRecoveryCode.returnToAccount[locale]}
++        </button>
++      ) : (
++        <a className='mt-6' href={redirectUri}>{manageRecoveryCode.redirect[locale]}</a>
++      )}
+     </>
+   )
+ }
+diff --git a/server/src/pages/tools/authRuntime.ts b/server/src/pages/tools/authRuntime.ts
+index 5a3c17042f9d8b711003ee7c26b07e46d3bd7dad..0218103d531d098dd848b2bf40f99c76aed91929 100644
+--- a/server/src/pages/tools/authRuntime.ts
++++ b/server/src/pages/tools/authRuntime.ts
+@@ -6,6 +6,7 @@ export interface AuthRuntime {
+   initialProps: Record<string, unknown>;
+   active: boolean;
+   complete: (url: string) => void;
++  close?: () => void;
+ }
+ 
+ const initAuthRuntimeContext = () => {
+diff --git a/server/src/pages/tools/locale.ts b/server/src/pages/tools/locale.ts
+index 4b0eadb44bae666ec5564da61ae5885b1147e2aa..f51db401652b30975eaeb33b698f87990a416231 100644
+--- a/server/src/pages/tools/locale.ts
++++ b/server/src/pages/tools/locale.ts
+@@ -237,6 +237,11 @@ export const manageRecoveryCode = Object.freeze({
+     fr: 'Régénérer',
+     zh: '重新生成',
+   },
++  returnToAccount: {
++    en: 'Back to account',
++    fr: 'Retour au compte',
++    zh: '返回个人中心',
++  },
+   redirect: {
+     en: 'Redirect back',
+     fr: 'Rediriger en arrière',
+diff --git a/server/src/pages/views/ManageRecoveryCode.tsx b/server/src/pages/views/ManageRecoveryCode.tsx
+index 2cc9c402a514d31666808cf8e47a3ebaa229ffdf..3ef0885f85160cef13ca6c7e80ec3b29b017f390 100644
+--- a/server/src/pages/views/ManageRecoveryCode.tsx
++++ b/server/src/pages/views/ManageRecoveryCode.tsx
+@@ -3,6 +3,7 @@ import {
+   useManageRecoveryCodeForm, useSubmitError, View,
+ } from 'pages/hooks'
+ import { ManageRecoveryCode as ManageRecoveryCodeBlock } from 'pages/blocks'
++import { useAuthRuntime } from 'pages/tools/authRuntime'
+ 
+ export interface ManageRecoveryCodeProps {
+   locale: typeConfig.Locale;
+@@ -13,6 +14,7 @@ const ManageRecoveryCode = ({
+   locale,
+   onSwitchView,
+ }: ManageRecoveryCodeProps) => {
++  const runtime = useAuthRuntime()
+   const {
+     submitError, handleSubmitError,
+   } = useSubmitError({
+@@ -35,6 +37,7 @@ const ManageRecoveryCode = ({
+       onRegenerate={handleRegenerate}
+       submitError={submitError}
+       redirectUri={redirectUri}
++      onReturn={runtime?.close}
+       isGenerating={isGenerating}
+     />
+   )
+diff --git a/server/src/routes/account.tsx b/server/src/routes/account.tsx
+index 58f3732590a50313ea70d56eea393ff6c7a071e0..31f9387cf371986ce311f4887caed2eef9bf23f9 100644
+--- a/server/src/routes/account.tsx
++++ b/server/src/routes/account.tsx
+@@ -8,6 +8,7 @@ import { HTTPException } from 'hono/http-exception'
+ import * as social from 'services/accountSocial'
+ import * as card from 'services/accountProfile'
+ import * as security from 'services/accountSecurity'
++import * as browserSession from 'services/browserSession'
+ 
+ // This surface never resolves or exposes the administrator application's secret.
+ const account = new Hono<typeConfig.Context>()
+@@ -21,10 +22,11 @@ account.onError((error, c) => {
+   if (
+     ['/account/api/profile', '/account/api/profile/avatar', '/account/api/apps', '/account/api/sessions'].includes(c.req.path) ||
+     c.req.path.startsWith('/account/api/apps/') ||
+-    c.req.path.startsWith('/account/api/sessions/')
++    c.req.path.startsWith('/account/api/sessions/') ||
++    c.req.path.startsWith('/account/api/browser-sessions')
+   ) {
+     const status = error instanceof HTTPException
+-      ? error.status === 401 ? 401 : error.status === 404 ? 404 : error.status === 403 || error.message === 'NACCOUNT_SOCIAL_REQUEST_DENIED' ? 403 : error.status === 400 ? 400 : 500
++      ? error.status === 401 ? 401 : error.status === 404 ? 404 : error.status === 403 || error.message === 'NACCOUNT_SOCIAL_REQUEST_DENIED' ? 403 : error.status === 400 ? 400 : error.status === 409 ? 409 : 500
+       : 500
+     return c.json({ error: status === 500 ? 'NACCOUNT_REQUEST_FAILED' : 'NACCOUNT_REQUEST_DENIED' }, status)
+   }
+@@ -71,6 +73,21 @@ account.delete('/account/api/apps/:clientId/consent', authMiddleware.spaProfile,
+ account.get('/account/api/sessions', authMiddleware.spaProfile, card.sessions)
+ account.delete('/account/api/sessions', authMiddleware.spaProfile, card.revokeAllSessions)
+ account.delete('/account/api/sessions/:sessionId', authMiddleware.spaProfile, card.revokeSession)
++account.get('/account/api/browser-sessions', authMiddleware.spaProfile, async (c) => {
++  const user = await social.actor(c)
++  const currentId = c.get('access_token_body')?.browserSessionId
++  return c.json(await browserSession.list(c, user, c.req.query('cursor'), currentId))
++})
++account.delete('/account/api/browser-sessions', authMiddleware.spaProfile, async (c) => {
++  const user = await social.actor(c)
++  const revoked = await browserSession.revokeOthers(c, user, c.get('access_token_body')?.browserSessionId)
++  return c.json({ success: true, revoked })
++})
++account.delete('/account/api/browser-sessions/:sessionId', authMiddleware.spaProfile, async (c) => {
++  const user = await social.actor(c)
++  await browserSession.revoke(c, user, c.req.param('sessionId'), c.get('access_token_body')?.browserSessionId)
++  return c.json({ success: true })
++})
+ account.get('/account/api/security', authMiddleware.spaProfile, security.status)
+ account.post('/account/api/security/start', bodyLimit({ maxSize: 8192 }), authMiddleware.spaProfile, security.start)
+ account.post('/account/api/security/complete', bodyLimit({ maxSize: 4096 }), authMiddleware.spaProfile, security.complete)
+diff --git a/server/src/services/accountEpoch.ts b/server/src/services/accountEpoch.ts
+index 2225ab9610e151df169fcd088eb08f1070f8a254..ec801b1f40db1c6d3d124b2d858272b0459f0ae5 100644
+--- a/server/src/services/accountEpoch.ts
++++ b/server/src/services/accountEpoch.ts
+@@ -10,3 +10,14 @@ export async function freshUser(c: Context<typeConfig.Context>, snapshot: Pick<u
+   }
+   return current
+ }
++
++export async function revokeAccountSessions(
++  db: D1Database, snapshot: Pick<userModel.Record, 'id' | 'securityVersion'>,
++) {
++  // Match the version proved by this request; a concurrent security change must not revoke newer sessions.
++  const result = await db.prepare(`UPDATE "user" SET "securityVersion" = COALESCE("securityVersion", 0) + 1
++    WHERE "id" = $1 AND "isActive" = 1 AND "deletedAt" IS NULL AND COALESCE("securityVersion", 0) = $2`)
++    .bind(snapshot.id, snapshot.securityVersion ?? 0).run()
++  if (!result.success) throw new Error('ACCOUNT_SESSION_REVOCATION_FAILED')
++  if (result.meta.changes !== 1) throw new HTTPException(401, { message: 'ACCOUNT_SESSION_REVOKED' })
++}
+diff --git a/server/src/services/accountProfile.ts b/server/src/services/accountProfile.ts
+index 0a4f84e338c27157ec8ee484ce2fcd0a82e5f084..44bdcf97bb07d54db4025bf387c69d4b5625c9e6 100644
+--- a/server/src/services/accountProfile.ts
++++ b/server/src/services/accountProfile.ts
+@@ -5,6 +5,8 @@ import { adapterConfig, errorConfig, typeConfig } from 'configs'
+ import { appModel, userAppConsentModel } from 'models'
+ import { kvService } from 'services'
+ import { timeUtil } from 'utils'
++import { revokeAccountSessions } from './accountEpoch'
++import * as browserSession from './browserSession'
+ import { actor, readStatus } from './accountSocial'
+ 
+ interface Card { nickname: string; signature: string; phone: string | null; avatar?: string }
+@@ -155,12 +157,14 @@ export const sessions = async (c: Context<typeConfig.Context>) => {
+   const now = timeUtil.getCurrentTimestamp()
+   const ttl = Number(c.env.SPA_REFRESH_TOKEN_EXPIRES_IN || 604800)
+   const rawSessions = await kvService.listActiveSessionsByUser(c.env.KV, user.id)
+-  const valid = rawSessions.filter((item) => (
++  const renewalCandidates = rawSessions.filter((item) => (
+     !!item.clientId &&
+     typeof item.expiredAt === 'number' &&
+     item.expiredAt > now &&
+     (item.securityVersion ?? 0) === (user.securityVersion ?? 0)
+   ))
++  const tracked = await browserSession.activeIds(c, user, renewalCandidates.map((item) => item.browserSessionId))
++  const valid = renewalCandidates.filter((item) => item.browserSessionId === undefined || tracked.has(item.browserSessionId))
+   const clientIds = [...new Set(valid.map((item) => item.clientId!))]
+   const appNames = new Map<string, string>()
+   await Promise.all(clientIds.map(async (id) => {
+@@ -191,8 +195,6 @@ export const revokeSession = async (c: Context<typeConfig.Context>) => {
+ 
+ export const revokeAllSessions = async (c: Context<typeConfig.Context>) => {
+   const user = await actor(c)
+-  const prefix = `${adapterConfig.BaseKVKey.RefreshToken}-${user.id}.`
+-  const { keys } = await c.env.KV.list({ prefix })
+-  await Promise.all(keys.map((entry) => c.env.KV.delete(entry.name)))
++  await revokeAccountSessions(c.env.DB, user)
+   return c.json({ success: true })
+ }
+diff --git a/server/src/services/browserSession.ts b/server/src/services/browserSession.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4dfbda8244cb7f812f0c9c4d849964f85909cb22
+--- /dev/null
++++ b/server/src/services/browserSession.ts
+@@ -0,0 +1,138 @@
++import { Context } from 'hono'
++import { HTTPException } from 'hono/http-exception'
++import { typeConfig } from 'configs'
++import { userModel } from 'models'
++import { timeUtil } from 'utils'
++
++type User = Pick<userModel.Record, 'id' | 'securityVersion'>
++type RequestContext = Context<typeConfig.Context>
++interface BrowserSession {
++  id: string;
++  browser: string;
++  platform: string;
++  createdAt: number;
++}
++
++const idPattern = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
++const sessionIdPattern = new RegExp(`^${idPattern}$`)
++const cursorPattern = new RegExp(`^(\\d{1,12})\\.(${idPattern})$`)
++const pageSize = 20
++const denied = () => new HTTPException(401, { message: 'BROWSER_SESSION_INACTIVE' })
++const now = timeUtil.getCurrentTimestamp
++const version = (user: User) => user.securityVersion ?? 0
++
++export const enabled = (c: RequestContext) => Boolean(
++  !c.env.PG_CONNECTION_STRING && c.env.NACCOUNT_PORTAL_CLIENT_ID && Number(c.env.SERVER_SESSION_EXPIRES_IN) > 0,
++)
++
++function displayAgent(value: string) {
++  const ua = value.slice(0, 512)
++  const browser = /Edg(?:A|iOS)?\//.test(ua) ? 'Edge'
++    : /Firefox\/|FxiOS\//.test(ua) ? 'Firefox'
++      : /Chrome\/|CriOS\//.test(ua) ? 'Chrome'
++        : /Version\/.*Safari\//.test(ua) ? 'Safari' : ''
++  const platform = /Android/.test(ua) ? 'Android' : /iPhone|iPad|iPod/.test(ua) ? 'iOS'
++    : /Windows/.test(ua) ? 'Windows' : /Macintosh/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : ''
++  return { browser, platform }
++}
++
++function grantDeadline(c: RequestContext, from: number) {
++  const environment = c.env
++  return from + Number(environment.AUTHORIZATION_CODE_EXPIRES_IN)
++    + Math.max(Number(environment.SERVER_SESSION_EXPIRES_IN), Number(environment.SPA_REFRESH_TOKEN_EXPIRES_IN))
++    + Number(environment.SPA_ACCESS_TOKEN_EXPIRES_IN)
++}
++
++export async function create(c: RequestContext, user: User) {
++  const id = crypto.randomUUID()
++  const timestamp = now()
++  const { browser, platform } = displayAgent(c.req.header('User-Agent') ?? '')
++  // Bound cleanup independently of valid session writes; no auth/photo/IP history is stored.
++  const [created] = await c.env.DB.batch([
++    c.env.DB.prepare(`INSERT INTO naccount_browser_session (id, userId, securityVersion, browser, platform, createdAt, expiresAt)
++      SELECT ?, id, ?, ?, ?, ?, ? FROM "user" WHERE id = ? AND isActive = 1 AND deletedAt IS NULL
++      AND COALESCE(securityVersion, 0) = ?`)
++      .bind(id, version(user), browser, platform, timestamp, grantDeadline(c, timestamp), user.id, version(user)),
++    c.env.DB.prepare(`DELETE FROM naccount_browser_session WHERE id IN
++      (SELECT id FROM naccount_browser_session WHERE expiresAt <= ? ORDER BY expiresAt LIMIT 50)`).bind(timestamp),
++  ])
++  if (!created.success) throw new Error('BROWSER_SESSION_CREATE_FAILED')
++  if (created.meta.changes !== 1) throw denied()
++  return id
++}
++
++export async function requireActive(c: RequestContext, user: User, id: string | undefined) {
++  if (id === undefined) return // Untracked credentials from earlier releases retain their existing lifetime.
++  if (typeof id !== 'string' || !sessionIdPattern.test(id) || c.env.PG_CONNECTION_STRING) throw denied()
++  const row = await c.env.DB.prepare(`SELECT 1 FROM naccount_browser_session
++    WHERE id = ? AND userId = ? AND securityVersion = ? AND revokedAt IS NULL AND expiresAt > ?`)
++    .bind(id, user.id, version(user), now()).first()
++  if (!row) throw denied()
++}
++
++export async function activeIds(c: RequestContext, user: User, ids: (string | undefined)[]) {
++  const tracked = [...new Set(ids.filter((id): id is string => typeof id === 'string' && sessionIdPattern.test(id)))]
++  if (tracked.length === 0 || c.env.PG_CONNECTION_STRING) return new Set<string>()
++  const { results } = await c.env.DB.prepare(`SELECT id FROM naccount_browser_session
++    WHERE id IN (SELECT value FROM json_each(?)) AND userId = ? AND securityVersion = ?
++    AND revokedAt IS NULL AND expiresAt > ?`)
++    .bind(JSON.stringify(tracked), user.id, version(user), now()).all<{ id: string }>()
++  return new Set(results.map((entry) => entry.id))
++}
++
++export async function extendForAuthorization(c: RequestContext, user: User, id: string) {
++  const timestamp = now()
++  const result = await c.env.DB.prepare(`UPDATE naccount_browser_session SET expiresAt = MAX(expiresAt, ?)
++    WHERE id = ? AND userId = ? AND securityVersion = ? AND revokedAt IS NULL AND expiresAt > ?`)
++    .bind(grantDeadline(c, timestamp), id, user.id, version(user), timestamp).run()
++  if (!result.success) throw new Error('BROWSER_SESSION_EXTEND_FAILED')
++  if (result.meta.changes !== 1) throw denied()
++}
++
++export async function list(c: RequestContext, user: User, cursor: string | undefined, currentId: string | undefined) {
++  const position = cursor === undefined ? null : cursorPattern.exec(cursor)
++  if (cursor !== undefined && !position) throw new HTTPException(400)
++  const { results } = await c.env.DB.prepare(`SELECT id, browser, platform, createdAt FROM naccount_browser_session
++    WHERE userId = ? AND securityVersion = ? AND revokedAt IS NULL AND expiresAt > ?
++    ${position ? 'AND (createdAt, id) < (?, ?)' : ''}
++    ORDER BY createdAt DESC, id DESC LIMIT ?`)
++    .bind(user.id, version(user), now(), ...(position ? [Number(position[1]), position[2]] : []), pageSize + 1)
++    .all<BrowserSession>()
++  const sessions = results.slice(0, pageSize)
++  const last = sessions.at(-1)
++  return {
++    currentKnown: currentId !== undefined,
++    sessions: sessions.map((entry) => ({ ...entry, current: entry.id === currentId })),
++    nextCursor: last && results.length > pageSize ? `${last.createdAt}.${last.id}` : null,
++  }
++}
++
++export async function revoke(c: RequestContext, user: User, id: string, currentId?: string) {
++  if (!sessionIdPattern.test(id)) throw new HTTPException(400)
++  const timestamp = now()
++  const result = await c.env.DB.prepare(`UPDATE naccount_browser_session SET revokedAt = ?
++    WHERE id = ? AND userId = ? AND securityVersion = ? AND revokedAt IS NULL AND expiresAt > ?
++    ${currentId ? `AND EXISTS (SELECT 1 FROM naccount_browser_session actor
++      WHERE actor.id = ? AND actor.userId = ? AND actor.securityVersion = ?
++      AND actor.revokedAt IS NULL AND actor.expiresAt > ?)` : ''}`)
++    .bind(timestamp, id, user.id, version(user), timestamp,
++      ...(currentId ? [currentId, user.id, version(user), timestamp] : [])).run()
++  if (!result.success) throw new Error('BROWSER_SESSION_REVOKE_FAILED')
++  if (result.meta.changes !== 1) throw new HTTPException(404)
++}
++
++export async function revokeOthers(c: RequestContext, user: User, currentId: string | undefined) {
++  if (!currentId) throw new HTTPException(409)
++  const timestamp = now()
++  // Check the initiating session in the same statement that updates the other sessions.
++  const result = await c.env.DB.prepare(`UPDATE naccount_browser_session SET revokedAt = ?
++    WHERE id <> ? AND userId = ? AND securityVersion = ? AND revokedAt IS NULL AND expiresAt > ?
++    AND EXISTS (SELECT 1 FROM naccount_browser_session actor
++      WHERE actor.id = ? AND actor.userId = ? AND actor.securityVersion = ?
++    AND actor.revokedAt IS NULL AND actor.expiresAt > ?)`)
++    .bind(timestamp, currentId, user.id, version(user), timestamp, currentId, user.id, version(user), timestamp)
++    .run()
++  if (!result.success) throw new Error('BROWSER_SESSION_REVOKE_FAILED')
++  if (result.meta.changes === 0) await requireActive(c, user, currentId)
++  return result.meta.changes
++}
+diff --git a/server/src/services/identity.ts b/server/src/services/identity.ts
+index 37ce018fcd97a97b6ebb7681f5380f65cfd59a3c..2c09550acfb3e9afc2fd3c224858d983f4809b4f 100644
+--- a/server/src/services/identity.ts
++++ b/server/src/services/identity.ts
+@@ -1,4 +1,5 @@
+ import { freshUser } from './accountEpoch'
++import * as browserSession from './browserSession'
+ import { Context } from 'hono'
+ import { env } from 'hono/adapter'
+ import {
+@@ -207,7 +208,8 @@ export const ensureAuthCodeIsSecured = async (
+   authCodeBody: typeConfig.AuthCodeBody,
+   options: { persistAuthCode?: boolean } = {},
+ ) => {
+-  await freshUser(c, authCodeBody.user)
++  const user = await freshUser(c, authCodeBody.user)
++  await browserSession.requireActive(c, user, authCodeBody.browserSessionId)
+   if (authCodeBody.isSecured) return
+ 
+   await verifyAuthCodeMfaAndConsent(
+@@ -235,7 +237,8 @@ export const processPostAuthorize = async (
+   authCodeBody: typeConfig.AuthCodeBody,
+   options: { persistAuthCode?: boolean } = {},
+ ) => {
+-  await freshUser(c, authCodeBody.user)
++  const user = await freshUser(c, authCodeBody.user)
++  await browserSession.requireActive(c, user, authCodeBody.browserSessionId)
+   const basicInfo = {
+     code: authCode,
+     redirectUri: authCodeBody.request.redirectUri,
+@@ -304,6 +307,10 @@ export const processPostAuthorize = async (
+       authCodeBody,
+       isSocialLogin,
+     )
++    if (!nextPage && options.persistAuthCode !== false && (authCodeBody.browserSessionId || sessionService.tracksHostedSession(c, authCodeBody))) {
++      await ensureAuthCodeIsSecured(c, authCode, authCodeBody, { persistAuthCode: !!authCodeBody.browserSessionId })
++      await sessionService.completeHostedSession(c, authCode, authCodeBody)
++    }
+     return {
+       ...authorizedResult, nextPage,
+     }
+@@ -437,6 +444,7 @@ export const processPostAuthorize = async (
+     }
+   }
+ 
++  const trackHosted = options.persistAuthCode !== false && sessionService.tracksHostedSession(c, authCodeBody)
+   await ensureAuthCodeIsSecured(
+     c,
+     authCode,
+@@ -491,10 +499,8 @@ export const processPostAuthorize = async (
+     }
+   }
+ 
+-  sessionService.setAuthInfoSession(
+-    c,
+-    authCodeBody,
+-  )
++  if (trackHosted) await sessionService.completeHostedSession(c, authCode, authCodeBody)
++  else sessionService.setAuthInfoSession(c, authCodeBody)
+ 
+   return authorizedResult
+ }
+@@ -527,6 +533,7 @@ export const processSignIn = async (
+     request,
+     mfa: mfaConfig ? mfaService.getAuthCodeBodyMfaConfig(mfaConfig) : undefined,
+   }
++  sessionService.markHostedSignIn(c, authCodeBody)
+   await kvService.storeAuthCode(
+     c.env.KV,
+     authCode,
+diff --git a/server/src/services/jwt.ts b/server/src/services/jwt.ts
+index 8a1d38b75e9b6a3f9d0b44b9f16563ef01bdbce5..4d8ab5d31fdf64f1828fd135259e2fd02601baa4 100644
+--- a/server/src/services/jwt.ts
++++ b/server/src/services/jwt.ts
+@@ -14,6 +14,7 @@ import {
+ } from 'configs'
+ import { kvService } from 'services'
+ import { freshUser } from './accountEpoch'
++import * as browserSession from './browserSession'
+ import {
+   cryptoUtil, loggerUtil,
+ } from 'utils'
+@@ -177,6 +178,7 @@ export const getAccessTokenBody = async (
+ 
+   if (accessTokenBody.tokenType !== 'service') {
+     const user = await freshUser(context, { authId: accessTokenBody.sub, securityVersion: accessTokenBody.securityVersion })
++    await browserSession.requireActive(context, user, accessTokenBody.browserSessionId)
+     // Request-local only, bound to this exact verified token object. Never reuse across requests.
+     context.set('verified_access_user', { token: accessTokenBody, user })
+   }
+@@ -194,6 +196,7 @@ export const genAccessToken = async (
+   impersonatedBy?: string | null,
+   securityVersion = 0,
+   skipFreshCheck = false,
++  browserSessionId?: string,
+ ) => {
+   const {
+     SPA_ACCESS_TOKEN_EXPIRES_IN,
+@@ -216,6 +219,7 @@ export const genAccessToken = async (
+     exp: accessTokenExpiresAt,
+     tokenType: isSpa ? 'user' : 'service',
+     ...(isSpa ? { securityVersion } : {}),
++    ...(isSpa && browserSessionId ? { browserSessionId } : {}),
+   }
+   if (roles) accessTokenBody.roles = roles
+   if (impersonatedBy) accessTokenBody.impersonatedBy = impersonatedBy
+diff --git a/server/src/services/oauth.ts b/server/src/services/oauth.ts
+index c6f9c10056b4f0ce9abfa4663a0530f7242b37bd..91d46b8f532a84696926b0de70091fe157a0d50a 100644
+--- a/server/src/services/oauth.ts
++++ b/server/src/services/oauth.ts
+@@ -17,6 +17,7 @@ import {
+   scopeService,
+   userService,
+ } from 'services'
++import * as browserSession from './browserSession'
+ import { oauthDto } from 'dtos'
+ import {
+   signInLogModel, userAttributeModel, userAttributeValueModel,
+@@ -49,6 +50,9 @@ export const handleAuthCodeTokenExchange = async (
+   ) {
+     throw new errorConfig.Forbidden(messageConfig.RequestError.WrongRedirectUri)
+   }
++  if (authInfo.requiresBrowserSession && !authInfo.browserSessionId) {
++    throw new errorConfig.Forbidden(messageConfig.RequestError.WrongAuthCode)
++  }
+   const { AUTH_CODE_VERIFIER_THRESHOLD: threshold } = env(c)
+ 
+   let ip: string | undefined
+@@ -140,6 +144,7 @@ export const handleAuthCodeTokenExchange = async (
+     undefined,
+     authInfo.user.securityVersion ?? 0,
+     true,
++    authInfo.browserSessionId,
+   )
+ 
+   const result: PostTokenByAuthCodeRes = {
+@@ -170,6 +175,7 @@ export const handleAuthCodeTokenExchange = async (
+         scope,
+         roles: userRoles,
+         expiredAt: refreshTokenExpiresAt,
++        ...(authInfo.browserSessionId ? { browserSessionId: authInfo.browserSessionId } : {}),
+       },
+       refreshTokenExpiresIn,
+     )
+@@ -282,6 +288,7 @@ export const handleRefreshTokenTokenExchange = async (
+     throw new errorConfig.UnAuthorized(messageConfig.RequestError.UserDisabled)
+   }
+ 
++  await browserSession.requireActive(c, user, refreshTokenBody.browserSessionId)
+   // Refresh current grants instead of replaying the roles captured at login.
+   const roles = await roleService.getUserRoles(c, user.id)
+ 
+@@ -300,6 +307,7 @@ export const handleRefreshTokenTokenExchange = async (
+     refreshTokenBody.impersonatedBy,
+     refreshTokenBody.securityVersion ?? 0,
+     true,
++    refreshTokenBody.browserSessionId,
+   )
+ 
+   const result: PostTokenByRefreshTokenRes = {
+diff --git a/server/src/services/session.ts b/server/src/services/session.ts
+index 5e1cc6617a5ab9edd1f684e05eab26a489df0723..2e5202c2bd83e57f52fb3cd76bf2d836f5ddfb6a 100644
+--- a/server/src/services/session.ts
++++ b/server/src/services/session.ts
+@@ -1,12 +1,19 @@
+ import { Context } from 'hono'
+ import { env } from 'hono/adapter'
++import { HTTPException } from 'hono/http-exception'
+ import {
+   adapterConfig, typeConfig,
+ } from 'configs'
+ import { timeUtil } from 'utils'
+ import { freshUser } from './accountEpoch'
++import * as browserSession from './browserSession'
++import * as kvService from './kv'
+ 
+ const PRIMARY_SSO_KEY = 'naccount-primary-sso'
++const BROWSER_SESSION_KEY = 'naccount-browser-session'
++type UserSnapshot = Pick<typeConfig.AuthCodeBody['user'], 'id' | 'authId' | 'securityVersion'>
++type PrimarySso = { user: UserSnapshot; expiresOn: number; browserSessionId?: string }
++type ClientSso = PrimarySso & Pick<typeConfig.AuthCodeBody, 'appId' | 'appName'> & { request: { clientId: string } }
+ 
+ export const setAuthInfoSession = (
+   c: Context<typeConfig.Context>,
+@@ -16,75 +23,107 @@ export const setAuthInfoSession = (
+   if (sessionExpiresIn) {
+     const session = c.get('session')
+     if (!session) return
++    const primary = session.get(PRIMARY_SSO_KEY) as PrimarySso | null
++    // Account policies and legacy flows must not replace the tracked identity for this user.
++    if (!authInfo.browserSessionId && primary?.browserSessionId && primary.user.id === authInfo.user.id) return
+     const expiresOn = timeUtil.getCurrentTimestamp() + sessionExpiresIn
+-    const key = adapterConfig.getAuthInfoSessionKeyByClientId(authInfo.request.clientId)
++    const { id, authId, securityVersion } = authInfo.user
++    const user = { id, authId, securityVersion }
++    const { clientId } = authInfo.request
++    const key = adapterConfig.getAuthInfoSessionKeyByClientId(clientId)
+     session.set(
+       key,
+       {
+         appId: authInfo.appId,
+         appName: authInfo.appName,
+-        user: authInfo.user,
+-        request: authInfo.request,
++        user,
++        request: { clientId },
+         expiresOn,
++        browserSessionId: authInfo.browserSessionId,
+       },
+     )
+     session.set(
+       PRIMARY_SSO_KEY,
+       {
+-        user: authInfo.user,
++        user,
+         expiresOn,
++        browserSessionId: authInfo.browserSessionId,
+       },
+     )
++    session.set(BROWSER_SESSION_KEY, authInfo.browserSessionId ?? null)
+   }
+ }
+ 
+-export const getPrimarySsoUser = async (
++export const getPrimarySsoSession = async (
+   c: Context<typeConfig.Context>,
+ ) => {
+   const { SERVER_SESSION_EXPIRES_IN: sessionExpiresIn } = env(c)
+   if (!sessionExpiresIn) return null
+   const session = c.get('session')
+   if (!session) return null
+-  const stored = session.get(PRIMARY_SSO_KEY) as { user: typeConfig.AuthCodeBody['user']; expiresOn: number } | null
++  const stored = session.get(PRIMARY_SSO_KEY) as PrimarySso | null
+   if (!stored || timeUtil.getCurrentTimestamp() > stored.expiresOn) return null
++  if ((session.get(BROWSER_SESSION_KEY) ?? undefined) !== stored.browserSessionId) return null
+   try {
+-    return await freshUser(c, stored.user)
+-  } catch {
++    const user = await freshUser(c, stored.user)
++    await browserSession.requireActive(c, user, stored.browserSessionId)
++    return { user, browserSessionId: stored.browserSessionId }
++  } catch (error) {
++    if (!(error instanceof HTTPException) || error.status !== 401) throw error
+     session.set(PRIMARY_SSO_KEY, null)
+     return null
+   }
+ }
+ 
++export const getPrimarySsoUser = async (c: Context<typeConfig.Context>) => (await getPrimarySsoSession(c))?.user ?? null
++
+ export const getAuthInfoSession = async (
+   c: Context<typeConfig.Context>, clientId: string,
+ ) => {
+   const { SERVER_SESSION_EXPIRES_IN: sessionExpiresIn } = env(c)
+   if (sessionExpiresIn) {
+     const session = c.get('session')
++    if (!session) return null
+     const key = adapterConfig.getAuthInfoSessionKeyByClientId(clientId)
+-    const stored = session.get(key) as typeConfig.AuthCodeBody & {expiresOn: number} | null
++    const stored = session.get(key) as ClientSso | null
+     if (!stored || timeUtil.getCurrentTimestamp() > stored.expiresOn) return null
+-    try { await freshUser(c, stored.user) } catch { session.set(key, null); return null }
+-    return stored
++    if ((session.get(BROWSER_SESSION_KEY) ?? undefined) !== stored.browserSessionId) return null
++    const primary = session.get(PRIMARY_SSO_KEY) as PrimarySso | null
++    if (primary && primary.user.id !== stored.user.id) return null
++    try {
++      const user = await freshUser(c, stored.user)
++      await browserSession.requireActive(c, user, stored.browserSessionId)
++      return { ...stored, user }
++    } catch (error) {
++      if (!(error instanceof HTTPException) || error.status !== 401) throw error
++      session.set(key, null)
++      return null
++    }
+   }
+   return null
+ }
+ 
+-export const removeAuthInfoSession = (
+-  c: Context<typeConfig.Context>, clientId: string,
+-) => {
+-  const { SERVER_SESSION_EXPIRES_IN: sessionExpiresIn } = env(c)
+-  if (sessionExpiresIn) {
+-    const session = c.get('session')
+-    if (!session) return
+-    const key = adapterConfig.getAuthInfoSessionKeyByClientId(clientId)
+-    session.set(
+-      key,
+-      null,
+-    )
+-    session.set(
+-      PRIMARY_SSO_KEY,
+-      null,
+-    )
++export const tracksHostedSession = (c: Context<typeConfig.Context>, authInfo: typeConfig.AuthCodeBody) => (
++  browserSession.enabled(c) && !!c.get('session') &&
++  (!authInfo.request.policy || authInfo.request.policy === 'sign_in_or_sign_up')
++)
++
++export function markHostedSignIn(c: Context<typeConfig.Context>, authInfo: typeConfig.AuthCodeBody) {
++  if (tracksHostedSession(c, authInfo)) authInfo.requiresBrowserSession = true
++}
++
++export async function completeHostedSession(c: Context<typeConfig.Context>, code: string, authInfo: typeConfig.AuthCodeBody) {
++  if (tracksHostedSession(c, authInfo) && !authInfo.browserSessionId) {
++    const current = await getPrimarySsoSession(c)
++    if (current?.user.id === authInfo.user.id && current.browserSessionId) {
++      authInfo.browserSessionId = current.browserSessionId
++      await browserSession.extendForAuthorization(c, authInfo.user, current.browserSessionId)
++    } else {
++      authInfo.browserSessionId = await browserSession.create(c, authInfo.user)
++    }
++    await kvService.storeAuthCode(c.env.KV, code, authInfo, Number(c.env.AUTHORIZATION_CODE_EXPIRES_IN))
+   }
++  setAuthInfoSession(c, authInfo)
+ }
++
++export const removeAuthInfoSession = (c: Context<typeConfig.Context>) => c.get('session')?.deleteSession()
+diff --git a/server/src/tests/mock.ts b/server/src/tests/mock.ts
+index 68d694cdcf1d5664c545f899f00ad9330a5be9c2..a9e3271fabbb97470d8edb67b2db0cabd376adab 100644
+--- a/server/src/tests/mock.ts
++++ b/server/src/tests/mock.ts
+@@ -30,7 +30,8 @@ export const kv: { [key: string]: string } = {}
+ 
+ export const sessionStore: { [key: string]: string } = {}
+ export const session = {
+-  get: (key: string) => sessionStore[key],
++  deleteSession: () => { Object.keys(sessionStore).forEach((key) => delete sessionStore[key]) },
++  get: (key: string) => sessionStore[key] ?? null,
+   set: (
+     key: string, value: string,
+   ) => {

@@ -1,0 +1,30 @@
+From 4f406d8880a927cfd6763244ae02fd8953d83e88 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 08:46:47 +0800
+Subject: [PATCH] test(auth): align embedded session snapshot
+
+NAccount-Patch-Topic: remember-me-30-day
+---
+ server/src/__tests__/normal/embedded/initiate.test.ts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/server/src/__tests__/normal/embedded/initiate.test.ts b/server/src/__tests__/normal/embedded/initiate.test.ts
+index d40c18cfccf64dafa07b060f5b8756a93ebd0f00..64d710d715c3f16c2d37862122071836d3470bf8 100644
+--- a/server/src/__tests__/normal/embedded/initiate.test.ts
++++ b/server/src/__tests__/normal/embedded/initiate.test.ts
+@@ -104,6 +104,7 @@ describe(
+             redirectUri: 'http://localhost:3000',
+             scopes: ['profile', 'openid', 'offline_access'],
+             locale: 'en',
++            rememberMe: false,
+             codeChallengeMethod: 's256',
+             codeChallenge: await genCodeChallenge('abc'),
+           },
+@@ -143,6 +144,7 @@ describe(
+             redirectUri: 'http://localhost:3000',
+             scopes: ['profile', 'openid', 'offline_access'],
+             locale: 'en',
++            rememberMe: false,
+             codeChallengeMethod: 's256',
+             codeChallenge: await genCodeChallenge('abc'),
+             org: 'default',
